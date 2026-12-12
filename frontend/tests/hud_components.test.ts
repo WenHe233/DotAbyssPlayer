@@ -240,6 +240,7 @@ describe('Round 5 SettingsModal & Translation Source API', () => {
       translation_source: 'ztztfdsf',
       translation_repo_url: '',
       platform: 'darwin',
+      download_concurrency: 16,
       translation_stats: {
         source: 'ztztfdsf',
         repo_url: 'https://github.com/ztztfdsf/dotabyss-x-mod',
@@ -252,6 +253,10 @@ describe('Round 5 SettingsModal & Translation Source API', () => {
     });
     expect(normalized.useLocalClient).toBe(false);
     expect(normalized.platform).toBe('darwin');
+    expect(normalized.downloadConcurrency).toBe(16);
+    expect(normalizeAppSettings({}).downloadConcurrency).toBe(8);
+    expect(normalizeAppSettings({ download_concurrency: 0 }).downloadConcurrency).toBe(1);
+    expect(normalizeAppSettings({ download_concurrency: 128 }).downloadConcurrency).toBe(64);
     expect(normalized.translationSource).toBe('ztztfdsf');
     expect(normalized.translationStats?.nativeLang).toBe('zh-Hans');
     expect(normalized.translationStats?.novelCount).toBe(1537);
@@ -504,5 +509,109 @@ describe('Round 5 SettingsModal & Translation Source API', () => {
     const formatted = formatSyncedAt('2026-12-12T09:44:17.642515+00:00');
     expect(formatted).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
     expect(formatted).not.toContain('642515');
+  });
+
+  it('exposes online download concurrency slider (1-64, default 8), presets, and serializes download_concurrency on save', async () => {
+    const host = document.createElement('div');
+    const i18n: I18nDisplaySettings = {
+      language: 'zh-Hans',
+      bilingualMode: 'zh_with_ja_sub',
+      showRuby: true,
+      enableAiFallback: false,
+    };
+    const audio: AudioSettings = {
+      masterVolume: 0.85,
+      bgmVolume: 0.7,
+      seVolume: 0.8,
+      voiceVolume: 1,
+      muted: false,
+      autoWaitVoice: true,
+    };
+    const baseSettings: AppSettings = {
+      profile: 'windows-dmm-r18',
+      useLocalClient: false,
+      localClientDir: '',
+      sfwMode: false,
+      hideNtr: false,
+      platform: 'win32',
+      translationSource: 'ztztfdsf',
+      translationRepoUrl: '',
+    };
+
+    const origFetch = globalThis.fetch;
+    let capturedBody: Record<string, unknown> | null = null;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(input)).toBe('/api/settings');
+      expect(init?.method).toBe('PUT');
+      capturedBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          ...baseSettings,
+          download_concurrency: capturedBody.download_concurrency,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as unknown as typeof fetch;
+
+    const onSettingsUpdated = vi.fn();
+
+    try {
+      render(
+        h(SettingsModal, {
+          open: true,
+          settings: baseSettings,
+          i18nSettings: i18n,
+          audioSettings: audio,
+          onClose: () => {},
+          onSettingsUpdated,
+          onUpdateI18n: () => {},
+          onUpdateAudio: () => {},
+        }),
+        host
+      );
+
+      const slider = host.querySelector('input[type="range"][aria-label="在线下载并发数"]') as HTMLInputElement | null;
+      expect(slider).not.toBeNull();
+      expect(slider!.min).toBe('1');
+      expect(slider!.max).toBe('64');
+      expect(slider!.value).toBe('8');
+      expect(host.querySelector('[data-testid="download-concurrency-value"]')?.textContent).toContain('8 并发');
+      expect(host.textContent).toContain('纯在线模式自动并发预拉本话与图鉴资源');
+
+      // Click preset "16"
+      const presetGroup = host.querySelector('[aria-label="下载并发预设"]');
+      const preset16 = Array.from(presetGroup?.querySelectorAll('button') ?? []).find(
+        (b) => b.textContent?.trim() === '16'
+      );
+      expect(preset16).toBeDefined();
+      preset16!.click();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(host.querySelector('[data-testid="download-concurrency-value"]')?.textContent).toContain('16 并发');
+
+      // Drag slider to 24
+      slider!.value = '24';
+      slider!.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(host.querySelector('[data-testid="download-concurrency-value"]')?.textContent).toContain('24 并发');
+
+      // Save settings -> serializes download_concurrency: 24 to PUT /api/settings
+      const saveBtn = Array.from(host.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('保存设置')
+      );
+      expect(saveBtn).toBeDefined();
+      saveBtn!.click();
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(capturedBody).not.toBeNull();
+      expect(capturedBody!.downloadConcurrency).toBe(24);
+      expect(capturedBody!.download_concurrency).toBe(24);
+      expect(onSettingsUpdated).toHaveBeenCalledWith(
+        expect.objectContaining({ downloadConcurrency: 24 })
+      );
+      expect(host.textContent).toContain('设置已保存并生效 ✓');
+    } finally {
+      globalThis.fetch = origFetch;
+      render(null, host);
+    }
   });
 });

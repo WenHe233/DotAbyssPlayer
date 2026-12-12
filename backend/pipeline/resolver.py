@@ -328,3 +328,324 @@ def resolve_episode_dependencies(
             _add_unique(deps.se_cues, "adult_se")
 
     return deps
+
+
+def collect_episode_bundle_ids(
+    accessor: BundleAccessor,
+    deps: EpisodeDependencies,
+) -> list[int]:
+    """
+    Resolve all visual & audio asset dependencies in `deps` to a deduplicated list of Addressables
+    `bundle_ids` (including per-key `key_deps`) suitable for concurrent prefetching via `accessor.prefetch_bundles`.
+    """
+    from backend.pipeline.extract_charastand import _resolve_charastand_key
+    from backend.pipeline.extract_live2d import resolve_live2d_keys
+
+    seen: set[int] = set()
+    out: list[int] = []
+
+    def add_bid(bid: int | None) -> None:
+        if bid is not None and bid in accessor.bundles and bid not in seen:
+            seen.add(bid)
+            out.append(bid)
+
+    def add_key(pk: str | None) -> None:
+        if not pk or pk not in accessor.keys:
+            return
+        try:
+            owner, kdeps = accessor.get_bundle_and_dep_ids(pk)
+        except KeyError:
+            return
+        add_bid(owner)
+        for d in kdeps:
+            add_bid(d)
+
+    # 1. 2D Backgrounds
+    for bg in deps.backgrounds:
+        clean = str(bg).strip().strip("/").removesuffix(".png")
+        if clean.lower().startswith("ui/bg/novel/"):
+            clean = clean[len("ui/bg/novel/") :]
+        if not clean:
+            continue
+        pk = find_key_case_insensitive(
+            accessor,
+            f"Assets/Project/LazyAssets/General/UI/BG/Novel/{clean}.png",
+            prefix="Assets/Project/LazyAssets/General/UI/BG/Novel/",
+            suffix=f"/{clean}.png",
+        ) or find_key_case_insensitive(
+            accessor,
+            f"Assets/Project/LazyAssets/General/{clean}.png",
+            prefix="Assets/Project/LazyAssets/General/",
+            suffix=f"/{clean.rsplit('/', 1)[-1]}.png",
+        )
+        add_key(pk)
+
+    # 2. 2D SubImages
+    for sub in deps.subimages:
+        clean = str(sub).strip().strip("/").removesuffix(".png")
+        if not clean:
+            continue
+        pk = find_key_case_insensitive(
+            accessor,
+            f"Assets/Project/LazyAssets/General/{clean}.png",
+            prefix="Assets/Project/LazyAssets/General/",
+            suffix=f"/{clean.rsplit('/', 1)[-1]}.png",
+        ) or find_key_case_insensitive(
+            accessor,
+            f"Assets/Project/LazyAssets/General/UI/BG/Novel/{clean}.png",
+            prefix="Assets/Project/LazyAssets/General/UI/BG/Novel/",
+            suffix=f"/{clean}.png",
+        )
+        add_key(pk)
+
+    # 3. 2D EventStills
+    for st in deps.stills:
+        clean = str(st).strip().removesuffix(".prefab")
+        if not clean:
+            continue
+        add_key(
+            find_key_case_insensitive(
+                accessor,
+                f"Assets/Project/LazyAssets/General/Novel/EventStills/Prefabs/{clean}.prefab",
+                prefix="Assets/Project/LazyAssets/General/Novel/EventStills/Prefabs/",
+                suffix=f"/{clean}.prefab",
+            )
+        )
+
+    # 4. 2D Transitions
+    for tr in deps.transitions:
+        clean = str(tr).strip().removesuffix(".png")
+        if not clean:
+            continue
+        add_key(
+            find_key_case_insensitive(
+                accessor,
+                f"Assets/Project/LazyAssets/General/Novel/Transition/Textures/{clean}.png",
+                prefix="Assets/Project/LazyAssets/General/Novel/Transition/Textures/",
+                suffix=f"/{clean}.png",
+            )
+        )
+
+    # 5. 2D Effects
+    for fx in deps.effects2d:
+        clean = str(fx).strip().strip("/").removesuffix(".prefab")
+        if not clean:
+            continue
+        leaf = clean.rsplit("/", 1)[-1]
+        pk = find_key_case_insensitive(
+            accessor,
+            f"Assets/Project/LazyAssets/General/Effects/Novel/{clean}.prefab",
+            prefix="Assets/Project/LazyAssets/General/Effects/Novel/",
+            suffix=f"/{leaf}.prefab",
+        ) or find_key_case_insensitive(
+            accessor,
+            f"Assets/Project/LazyAssets/General/Effects/Novel/PrefabCreate/{clean}.prefab",
+            prefix="Assets/Project/LazyAssets/General/Effects/Novel/PrefabCreate/",
+            suffix=f"/{leaf}.prefab",
+        )
+        add_key(pk)
+
+    # 6. Screen-space LineWork UI
+    add_key(
+        find_key_case_insensitive(
+            accessor,
+            "Assets/Project/LazyAssets/General/UI/SceneUI/NovelUI/Prefabs/NovelLineWork.prefab",
+            prefix="Assets/Project/LazyAssets/General/UI/SceneUI/NovelUI/Prefabs/",
+            suffix="/novellinework.prefab",
+        )
+    )
+
+    # 7. 2D CharaStands (+ shared Pose00..03.anim) & 2D Emotions
+    for cid in deps.charastands:
+        try:
+            pk, _ = _resolve_charastand_key(accessor, cid)
+            add_key(pk)
+        except Exception:
+            continue
+    if deps.charastands:
+        for idx in range(4):
+            add_key(f"Assets/Project/LazyAssets/General/Common/Novel/Animator/Pose0{idx}.anim")
+
+    for emo2 in deps.emotions2d:
+        clean = str(emo2).strip().removesuffix(".prefab")
+        if clean.lower().startswith("emo_"):
+            clean = clean[4:]
+        if not clean:
+            continue
+        add_key(
+            find_key_case_insensitive(
+                accessor,
+                f"Assets/Project/LazyAssets/General/UI/Emotion/CharaStand/Prefabs/Emo_{clean}.prefab",
+                prefix="Assets/Project/LazyAssets/General/UI/Emotion/CharaStand/Prefabs/",
+                suffix=f"emo_{clean}.prefab",
+            )
+        )
+
+    # 8. Live2D Cubism 4 models
+    for mid in deps.live2d_models:
+        try:
+            _, l2d_keys = resolve_live2d_keys(accessor, mid)
+            for lk in l2d_keys:
+                add_key(lk)
+        except Exception:
+            continue
+
+    # 9. 3D / 2.5D DotStage, DotAsset, DotObject, DotPrefab
+    for folder_id, stage_id in deps.dot_stages:
+        fid = str(folder_id).strip()
+        sid = str(stage_id).strip().removesuffix(".prefab")
+        if not fid or not sid:
+            continue
+        add_key(
+            find_key_case_insensitive(
+                accessor,
+                f"Assets/Project/LazyAssets/General/Ingame/StageAssets/{fid}/Prefabs/{sid}.prefab",
+                prefix=f"Assets/Project/LazyAssets/General/Ingame/StageAssets/{fid}/",
+                suffix=f"/{sid}.prefab",
+            )
+        )
+
+    for da in deps.dot_assets:
+        clean = str(da).strip().removesuffix(".prefab")
+        if not clean:
+            continue
+        add_key(
+            find_key_case_insensitive(
+                accessor,
+                f"Assets/Project/LazyAssets/General/Novel/StageAssets/{clean}/Prefabs/{clean}.prefab",
+                prefix="Assets/Project/LazyAssets/General/Novel/StageAssets/",
+                suffix=f"/{clean}.prefab",
+            )
+        )
+
+    for dobj in deps.dot_objects:
+        oid = str(dobj).strip().removesuffix(".prefab")
+        if not oid:
+            continue
+        add_key(
+            find_key_case_insensitive(
+                accessor,
+                f"Assets/Project/LazyAssets/General/Novel/StageObjects/{oid}.prefab",
+                prefix="Assets/Project/LazyAssets/General/Novel/StageObjects/",
+                suffix=f"/{oid}.prefab",
+            )
+        )
+
+    for dpf in deps.dot_prefabs:
+        clean = str(dpf).strip().strip("/").removesuffix(".prefab")
+        if not clean:
+            continue
+        add_key(
+            find_key_case_insensitive(
+                accessor,
+                f"Assets/Project/LazyAssets/General/{clean}.prefab",
+                prefix="Assets/Project/LazyAssets/General/",
+                suffix=f"/{clean.rsplit('/', 1)[-1]}.prefab",
+            )
+        )
+
+    # 10. Spine 4.1.23 DotUnits
+    for unit_type, asset_id in deps.dot_units:
+        utype = str(unit_type or "CHARA").strip().upper()
+        if utype not in ("CHARA", "ENEMY", "BOSS"):
+            utype = "CHARA"
+        clean_id = str(asset_id).strip()
+        for pfx in ("Unit", "unit", "Chara", "chara", "Enemy", "enemy", "Boss", "boss"):
+            if clean_id.startswith(pfx) and len(clean_id) > len(pfx) and clean_id[len(pfx)].isdigit():
+                clean_id = clean_id[len(pfx) :]
+                break
+        if not clean_id:
+            continue
+        cat_dir, unit_folder = {
+            "CHARA": ("Chara", f"Unit{clean_id}"),
+            "ENEMY": ("Enemy", f"Enemy{clean_id}"),
+            "BOSS": ("Boss", f"Boss{clean_id}"),
+        }[utype]
+        novel_prefix = f"Assets/Project/LazyAssets/General/Novel/Spine/{cat_dir}/{unit_folder}/"
+        u_keys = accessor.find_keys(prefix=novel_prefix)
+        if not u_keys:
+            novel_low = novel_prefix.lower()
+            u_keys = [
+                k
+                for k in accessor.find_keys(prefix=f"Assets/Project/LazyAssets/General/Novel/Spine/{cat_dir}/")
+                if k.lower().startswith(novel_low)
+            ]
+        if not u_keys:
+            u_keys = accessor.find_keys(prefix=f"Assets/Project/LazyAssets/General/Spine/{cat_dir}/{unit_folder}/")
+        for uk in u_keys:
+            add_key(uk)
+
+    # 11. DotEmos, DotIcons & DotBalloons
+    for demo in deps.dot_emos:
+        clean = str(demo).strip().removesuffix(".prefab")
+        if clean.lower().startswith("sdemo_"):
+            clean = clean[6:]
+        if not clean:
+            continue
+        pk = find_key_case_insensitive(
+            accessor,
+            f"Assets/Project/LazyAssets/General/UI/Emotion/SD/Prefabs/SdEmo_{clean}.prefab",
+            prefix="Assets/Project/LazyAssets/General/UI/Emotion/SD/Prefabs/",
+            suffix=f"sdemo_{clean}.prefab",
+        ) or find_key_case_insensitive(
+            accessor,
+            f"Assets/Project/LazyAssets/General/Novel/VariantSdEmotion/SdEmo_{clean}.prefab",
+            prefix="Assets/Project/LazyAssets/General/Novel/VariantSdEmotion/",
+            suffix=f"sdemo_{clean}.prefab",
+        )
+        add_key(pk)
+
+    for dicon in deps.dot_icons:
+        cid = str(dicon).strip().removesuffix(".prefab")
+        if cid.lower().startswith("dotnovelcharaicon"):
+            cid = cid[len("dotnovelcharaicon") :]
+        if not cid:
+            continue
+        add_key(
+            find_key_case_insensitive(
+                accessor,
+                f"Assets/Project/LazyAssets/General/Novel/DotNovelCharaIcon/Prefabs/DotNovelCharaIcon{cid}.prefab",
+                prefix="Assets/Project/LazyAssets/General/Novel/DotNovelCharaIcon/Prefabs/",
+                suffix=f"dotnovelcharaicon{cid.lower()}.prefab",
+            )
+        )
+
+    if deps.include_balloons or deps.dot_icons:
+        add_key("Assets/Project/LazyAssets/General/UI/SceneUI/NovelUI/Prefabs/DotNovelWorldUIBalloon.prefab")
+        add_key("Assets/Project/LazyAssets/General/UI/SceneUI/NovelUI/Prefabs/DotNovelTextUIBalloon.prefab")
+
+    # 12. CRI Audio (Voice banks, BGM cues, SE cues)
+    cri_idx = get_cri_index(accessor)
+    for vb in deps.voice_banks:
+        stem = str(vb).strip().lower()
+        if not stem:
+            continue
+        add_key(cri_idx.acb_by_stem.get(stem))
+        add_bid(cri_idx.awb_bundle_by_stem.get(stem))
+
+    for bgm in deps.bgm_cues:
+        stem = str(bgm).strip().lower()
+        if not stem:
+            continue
+        add_bid(cri_idx.awb_bundle_by_stem.get(stem))
+        add_key(cri_idx.acb_by_stem.get(stem))
+
+    for se in deps.se_cues:
+        low = str(se).strip().lower()
+        if not low:
+            continue
+        candidate_stems = [low]
+        if "_" in low:
+            candidate_stems.append(low.split("_", 1)[0])
+        m_se = re.match(r"^(se\d+)", low)
+        if m_se and m_se.group(1) not in candidate_stems:
+            candidate_stems.append(m_se.group(1))
+        bank_stem = next(
+            (s for s in candidate_stems if s in cri_idx.acb_by_stem or s in cri_idx.awb_bundle_by_stem),
+            None,
+        )
+        if bank_stem is not None:
+            add_key(cri_idx.acb_by_stem.get(bank_stem))
+            add_bid(cri_idx.awb_bundle_by_stem.get(bank_stem))
+
+    return out

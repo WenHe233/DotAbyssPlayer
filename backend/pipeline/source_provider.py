@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import ssl
 import time
 import threading
@@ -67,7 +68,7 @@ class MultiSourceProvider:
         self._ssl_context = create_tls12_ssl_context()
         self._client_lock = threading.Lock()
         self._http_client: httpx.Client | None = None
-        self._max_connections = max_connections
+        self._max_connections = max(12, int(max_connections))
         self._timeout = timeout_seconds
 
         self._inflight_lock = threading.Lock()
@@ -76,6 +77,17 @@ class MultiSourceProvider:
     def configure_client_cache(self, caches_dir: Path | None, use_local_client: bool = True) -> None:
         self.caches_dir = caches_dir.resolve() if caches_dir else None
         self.use_local_client = use_local_client
+
+    def configure_concurrency(self, max_connections: int) -> None:
+        """Dynamically adjust the TLS 1.2 Keep-Alive connection pool size (at least max(12, concurrency + 4))."""
+        target = max(12, min(128, int(max_connections) + 4))
+        with self._client_lock:
+            if target == self._max_connections:
+                return
+            self._max_connections = target
+            # Detach old client so subsequent requests lazily build a pool with the new limits
+            # without interrupting any currently streaming requests on other threads.
+            self._http_client = None
 
     def _get_http_client(self) -> httpx.Client:
         with self._client_lock:
@@ -132,6 +144,35 @@ class MultiSourceProvider:
                 pass
         return None
 
+    def _get_key_lock(self, cas_key: str) -> threading.Lock:
+        with self._inflight_lock:
+            key_lock = self._inflight_locks.get(cas_key)
+            if key_lock is None:
+                key_lock = threading.Lock()
+                self._inflight_locks[cas_key] = key_lock
+            return key_lock
+
+    def ensure_cached(self, rec: BundleRecord) -> bool:
+        """
+        Ensure `rec` is present on local disk (L1 client cache or L2 CAS) WITHOUT reading it into RAM.
+        Returns True if already cached locally or downloaded successfully; False on failure / offline.
+        """
+        if self.is_cached_locally(rec) is not None:
+            return True
+        if not self.allow_network or not rec.url:
+            return False
+
+        cas_path = self.l2_cas_path(rec)
+        key_lock = self._get_key_lock(rec.cas_key())
+        with key_lock:
+            if self.is_cached_locally(rec) is not None:
+                return True
+            try:
+                self._download_to_cas_file(rec, cas_path)
+                return True
+            except Exception:
+                return False
+
     def get_bytes(self, rec: BundleRecord) -> bytes:
         # 1. Fast path: L1 client cache (zero-copy direct read)
         l1 = self.l1_client_path(rec)
@@ -153,52 +194,76 @@ class MultiSourceProvider:
             raise ValueError(f"Bundle id={rec.id} has no download URL.")
 
         # Deduplicate concurrent downloads of the same CAS key
-        cas_key = rec.cas_key()
-        with self._inflight_lock:
-            key_lock = self._inflight_locks.get(cas_key)
-            if key_lock is None:
-                key_lock = threading.Lock()
-                self._inflight_locks[cas_key] = key_lock
-
+        key_lock = self._get_key_lock(rec.cas_key())
         with key_lock:
             if cas_path.is_file():
                 sz = cas_path.stat().st_size
                 if sz > 0 and (rec.size <= 0 or sz == rec.size):
                     return cas_path.read_bytes()
-            return self._download_to_cas(rec, cas_path)
+            return self._download_to_cas_file(rec, cas_path).read_bytes()
 
-    def _download_to_cas(self, rec: BundleRecord, cas_path: Path) -> bytes:
+    def _is_valid_cas_file(self, rec: BundleRecord, cas_path: Path) -> bool:
+        if not cas_path.is_file():
+            return False
+        try:
+            sz = cas_path.stat().st_size
+            return sz > 0 and (rec.size <= 0 or sz == rec.size)
+        except OSError:
+            return False
+
+    def _download_to_cas_file(self, rec: BundleRecord, cas_path: Path) -> Path:
         cas_path.parent.mkdir(parents=True, exist_ok=True)
-        part_path = cas_path.with_suffix(".part")
+        # Process + thread unique `.part` file prevents cross-process Windows WinError 32 collisions
+        part_path = cas_path.with_name(f"{cas_path.name}.{os.getpid()}.{threading.get_ident()}.part")
         client = self._get_http_client()
         last_err: Exception | None = None
 
-        for attempt in range(self.retries + 1):
+        try:
+            for attempt in range(self.retries + 1):
+                if self._is_valid_cas_file(rec, cas_path):
+                    return cas_path
+                try:
+                    existing = part_path.stat().st_size if part_path.is_file() else 0
+                    headers = {}
+                    if existing > 0:
+                        headers["Range"] = f"bytes={existing}-"
+
+                    with client.stream("GET", rec.url, headers=headers) as resp:
+                        if existing > 0 and resp.status_code == 200:
+                            existing = 0
+                        resp.raise_for_status()
+                        mode = "ab" if (existing > 0 and resp.status_code == 206) else "wb"
+                        with part_path.open(mode) as fh:
+                            for chunk in resp.iter_bytes(chunk_size=131072):
+                                fh.write(chunk)
+
+                    final_sz = part_path.stat().st_size
+                    if rec.size > 0 and final_sz != rec.size:
+                        part_path.unlink(missing_ok=True)
+                        raise IOError(f"Downloaded size mismatch for {rec.url}: expected {rec.size}, got {final_sz}")
+
+                    if self._is_valid_cas_file(rec, cas_path):
+                        return cas_path
+                    try:
+                        os.replace(part_path, cas_path)
+                    except OSError:
+                        if self._is_valid_cas_file(rec, cas_path):
+                            return cas_path
+                        raise
+                    return cas_path
+                except Exception as exc:
+                    last_err = exc
+                    if attempt < self.retries:
+                        time.sleep(0.5 * (2**attempt))
+
+            raise RuntimeError(
+                f"Failed to download bundle {rec.url} after {self.retries + 1} attempts: {last_err}"
+            ) from last_err
+        finally:
             try:
-                existing = part_path.stat().st_size if part_path.is_file() else 0
-                headers = {}
-                if existing > 0:
-                    headers["Range"] = f"bytes={existing}-"
+                part_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
-                with client.stream("GET", rec.url, headers=headers) as resp:
-                    if existing > 0 and resp.status_code == 200:
-                        existing = 0
-                    resp.raise_for_status()
-                    mode = "ab" if (existing > 0 and resp.status_code == 206) else "wb"
-                    with part_path.open(mode) as fh:
-                        for chunk in resp.iter_bytes(chunk_size=131072):
-                            fh.write(chunk)
-
-                final_sz = part_path.stat().st_size
-                if rec.size > 0 and final_sz != rec.size:
-                    part_path.unlink(missing_ok=True)
-                    raise IOError(f"Downloaded size mismatch for {rec.url}: expected {rec.size}, got {final_sz}")
-
-                part_path.replace(cas_path)
-                return cas_path.read_bytes()
-            except Exception as exc:
-                last_err = exc
-                if attempt < self.retries:
-                    time.sleep(0.5 * (2**attempt))
-
-        raise RuntimeError(f"Failed to download bundle {rec.url} after {self.retries + 1} attempts: {last_err}") from last_err
+    def _download_to_cas(self, rec: BundleRecord, cas_path: Path) -> bytes:
+        return self._download_to_cas_file(rec, cas_path).read_bytes()

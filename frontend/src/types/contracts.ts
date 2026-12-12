@@ -75,6 +75,8 @@ export interface AppSettings {
   translationStats?: TranslationSourceStats;
   /** Host platform reported by backend ('win32' | 'darwin' | 'linux') */
   platform?: string;
+  /** Concurrent HTTP bundle download workers (1..64, default 8) */
+  downloadConcurrency?: number;
   /** Optional LLM endpoint settings for AI translation */
   llmApiBase?: string;
   llmApiKey?: string;

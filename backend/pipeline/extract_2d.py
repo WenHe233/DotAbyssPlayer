@@ -150,6 +150,8 @@ def extract_ui_pack(
     force: bool = False,
     limit: int = 0,
     progress_cb: Callable[[int, int, str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    yield_cb: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """
     Batch-extract UI hub cover banners, chapter cards, character M/L portraits, R18 Story_S thumbnails,
@@ -180,11 +182,24 @@ def extract_ui_pack(
         if bid is not None:
             by_bundle[bid].append((pk, out_path))
 
+    # Concurrently prefetch all missing UI bundles (and transitive deps) to L2 CAS before decoding
+    if by_bundle:
+        accessor.prefetch_bundles(by_bundle.keys(), include_deps=True, cancel_check=cancel_check)
+
     total_bundles = len(by_bundle)
     extracted = 0
+    cancelled = False
     errors: list[dict[str, str]] = []
 
     for idx, (bid, items) in enumerate(by_bundle.items(), start=1):
+        if cancel_check is not None and cancel_check():
+            cancelled = True
+            break
+        if yield_cb is not None:
+            yield_cb()
+            if cancel_check is not None and cancel_check():
+                cancelled = True
+                break
         sample_name = items[0][1].name
         if progress_cb is not None:
             progress_cb(idx, total_bundles, sample_name)
@@ -277,10 +292,12 @@ def extract_ui_pack(
         "totalTargets": len(targets),
         "extracted": extracted,
         "skippedCached": skipped,
+        "cancelled": cancelled,
         "errorCount": len(errors),
         "errors": errors[:30],
     }
-    _atomic_write_json(marker, summary)
+    if not cancelled:
+        _atomic_write_json(marker, summary)
     return summary
 
 
@@ -522,7 +539,7 @@ def extract_still(
     if not force and still_json_path.is_file():
         try:
             cached_doc = json.loads(still_json_path.read_text(encoding="utf-8"))
-            if cached_doc.get("schemaVersion") == STILL_SCHEMA_VERSION:
+            if cached_doc.get("schemaVersion") == STILL_SCHEMA_VERSION and bool(cached_doc.get("layers")):
                 return f"{url_prefix}/still.json"
         except Exception:
             pass

@@ -250,12 +250,13 @@ def test_fastapi_routes_range_ui_and_prepare_playback(app_client: TestClient, te
     assert len(prep["parts"]) == 1
     assert len(prep["parts"][0]["rows"]) > 5
     assert prep["parts"][0]["translations"]["source"] in ("human", "mixed")
-    assert prep["manifest"]["episode_uid"] == "home:10010100001"
-    assert prep["manifest"]["schema_version"] == 5
-
-    # Verify automatic deep schema cache invalidation in ExtractionScheduler.load_cached_episode_bundle:
     import json as _json
     from backend.pipeline.scheduler import MANIFEST_SCHEMA_VERSION
+
+    assert prep["manifest"]["episode_uid"] == "home:10010100001"
+    assert prep["manifest"]["schema_version"] == MANIFEST_SCHEMA_VERSION
+
+    # Verify automatic deep schema cache invalidation in ExtractionScheduler.load_cached_episode_bundle:
 
     ctx = app_client.app.state.ctx
     ep_row = ctx.store.get_episode("home:10010100001")

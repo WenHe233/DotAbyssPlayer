@@ -10,6 +10,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException
 
 from backend.api import BackendContext, get_ctx
 from backend.config import validate_settings_patch
+from backend.db.master_indexer import run_dotabyss_sync_meta
 
 
 router = APIRouter()
@@ -73,11 +74,35 @@ def api_update_settings(
         updated = ctx.cfg.update_settings(mapped)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    # Refresh BundleAccessor's L1 cache path immediately when client_dir / use_local_client changes
-    if "client_dir" in mapped or "use_local_client" in mapped or "profile" in mapped:
+    # When switching to pure online mode (`use_local_client=False`), ensure `meta/` has a catalog
+    # (otherwise `resolved_locallow_dir()` is None and subsequent requests would fail with 500).
+    synced_online_catalog = False
+    if "use_local_client" in mapped and not updated.use_local_client:
+        has_meta_catalog = (ctx.cfg.meta_dir / "catalog_index.json").is_file() or any(
+            ctx.cfg.meta_dir.glob("*.bin")
+        )
+        if not has_meta_catalog:
+            try:
+                run_dotabyss_sync_meta(ctx.cfg, force_online=True)
+                synced_online_catalog = True
+            except Exception:
+                pass
+
+    # Refresh BundleAccessor's L1 cache path & concurrency immediately when settings change
+    if (
+        "client_dir" in mapped
+        or "use_local_client" in mapped
+        or "profile" in mapped
+        or "download_concurrency" in mapped
+        or synced_online_catalog
+    ):
         try:
-            acc = ctx.scheduler.get_accessor(reload=("profile" in mapped))
-            acc.provider.configure_client_cache(updated.resolved_caches_dir(), updated.use_local_client)
+            acc = ctx.scheduler.get_accessor(reload=("profile" in mapped or synced_online_catalog))
+            if "client_dir" in mapped or "use_local_client" in mapped or "profile" in mapped:
+                acc.provider.configure_client_cache(updated.resolved_caches_dir(), updated.use_local_client)
+            if "download_concurrency" in mapped or "profile" in mapped:
+                acc.download_concurrency = updated.download_concurrency
+                acc.provider.configure_concurrency(updated.download_concurrency)
         except Exception:
             pass
     if "translation_source" in mapped or "translation_repo_url" in mapped:

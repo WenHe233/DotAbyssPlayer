@@ -39,13 +39,14 @@ from backend.pipeline.extract_dot3d import (
     DOT_ICON_SCHEMA_VERSION,
     DOT_SCENE_SCHEMA_VERSION,
     DOT_UNIT_SCHEMA_VERSION,
+    _is_cached_prefab_scene_healthy,
     extract_dot3d_assets,
 )
 from backend.pipeline.extract_live2d import LIVE2D_SCHEMA_VERSION, extract_live2d_assets
-from backend.pipeline.extract_novel import extract_and_compile_episode_scripts
-from backend.pipeline.resolver import resolve_episode_dependencies
+from backend.pipeline.extract_novel import extract_and_compile_episode_scripts, find_novel_script_key
+from backend.pipeline.resolver import collect_episode_bundle_ids, resolve_episode_dependencies
 
-MANIFEST_SCHEMA_VERSION = 5
+MANIFEST_SCHEMA_VERSION = 6
 
 
 class SseBroker:
@@ -109,6 +110,23 @@ def execute_episode_extraction_worker(
     ep_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = ep_dir / "manifest.json"
 
+    # 0. Concurrently prefetch all novel script bundles for this episode
+    script_bids: list[int] = []
+    for sid in scripts:
+        pk = find_novel_script_key(accessor, sid)
+        if pk is not None:
+            try:
+                owner, kdeps = accessor.get_bundle_and_dep_ids(pk)
+                if owner not in script_bids:
+                    script_bids.append(owner)
+                for kd in kdeps:
+                    if kd not in script_bids:
+                        script_bids.append(kd)
+            except KeyError:
+                pass
+    if script_bids:
+        accessor.prefetch_bundles(script_bids, include_deps=True)
+
     # 1. Extract & compile novel CSV scripts
     parts, fts_by_script = extract_and_compile_episode_scripts(
         accessor=accessor,
@@ -119,8 +137,11 @@ def execute_episode_extraction_worker(
         force=force,
     )
 
-    # 2. Resolve exact visual & audio asset dependencies
+    # 2. Resolve exact visual & audio asset dependencies and concurrently prefetch all missing bundles to L2 CAS
     deps = resolve_episode_dependencies(accessor, scripts, parts)
+    dep_bids = collect_episode_bundle_ids(accessor, deps)
+    if dep_bids:
+        accessor.prefetch_bundles(dep_bids, include_deps=True)
 
     errors: list[str] = []
 
@@ -438,7 +459,14 @@ class ExtractionScheduler:
         # 1. 3D/2.5D DotStage, DotAsset, DotObject, DotPrefab & 2D Effects (`stage.json`)
         for scene_cat in ("dot_stages", "dot_assets", "dot_objects", "dot_prefabs", "effects2d"):
             for url in (manifest.get(scene_cat) or {}).values():
-                if not self._json_has_schema(self._data_url_to_path(url), DOT_SCENE_SCHEMA_VERSION):
+                sp = self._data_url_to_path(url)
+                if not self._json_has_schema(sp, DOT_SCENE_SCHEMA_VERSION):
+                    return False
+                try:
+                    sdoc = json.loads(sp.read_text(encoding="utf-8"))  # type: ignore[union-attr]
+                    if not _is_cached_prefab_scene_healthy(sdoc, sp.parent):  # type: ignore[union-attr]
+                        return False
+                except Exception:
                     return False
 
         # 2. Spine 4.1.23 DotUnits (`meta.json`)
@@ -448,7 +476,25 @@ class ExtractionScheduler:
 
         # 3. 3D World SD Emotions (`emo.json`)
         for url in set((manifest.get("dot_emos") or {}).values()):
-            if not self._json_has_schema(self._data_url_to_path(url), DOT_EMO_SCHEMA_VERSION):
+            ep = self._data_url_to_path(url)
+            if not self._json_has_schema(ep, DOT_EMO_SCHEMA_VERSION):
+                return False
+            try:
+                edoc = json.loads(ep.read_text(encoding="utf-8"))  # type: ignore[union-attr]
+                e_urls = [
+                    u
+                    for u in (
+                        [edoc.get("balloonUrl"), edoc.get("iconUrl")]
+                        + [p.get("url") for p in (edoc.get("parts") or []) if isinstance(p, dict)]
+                    )
+                    if isinstance(u, str) and u.strip()
+                ]
+                if not e_urls or not all(
+                    (ep.parent / Path(u).name).is_file() and (ep.parent / Path(u).name).stat().st_size > 0  # type: ignore[union-attr]
+                    for u in e_urls
+                ):
+                    return False
+            except Exception:
                 return False
 
         # 4. 3D DotCharaIcons (`icons.json` + face PNGs)
@@ -483,7 +529,14 @@ class ExtractionScheduler:
 
         # 6. 2D EventStills (`still.json`) & Screen-space LineWork (`linework.json`)
         for url in (manifest.get("stills") or {}).values():
-            if not self._json_has_schema(self._data_url_to_path(url), STILL_SCHEMA_VERSION):
+            sp = self._data_url_to_path(url)
+            if not self._json_has_schema(sp, STILL_SCHEMA_VERSION):
+                return False
+            try:
+                sdoc = json.loads(sp.read_text(encoding="utf-8"))  # type: ignore[union-attr]
+                if not sdoc.get("layers"):
+                    return False
+            except Exception:
                 return False
         lw_url = manifest.get("linework")
         if lw_url and not self._json_has_schema(self._data_url_to_path(lw_url), LINEWORK_SCHEMA_VERSION):
@@ -491,10 +544,36 @@ class ExtractionScheduler:
 
         # 7. 2D CharaStands (`manifest.json`) & 2D Emotions (`emotion.json`)
         for url in (manifest.get("charastands") or {}).values():
-            if not self._json_has_schema(self._data_url_to_path(url), CHARASTAND_SCHEMA_VERSION):
+            cp = self._data_url_to_path(url)
+            if not self._json_has_schema(cp, CHARASTAND_SCHEMA_VERSION):
+                return False
+            try:
+                cdoc = json.loads(cp.read_text(encoding="utf-8"))  # type: ignore[union-attr]
+                if not (
+                    cdoc.get("baseLayers")
+                    or cdoc.get("faces")
+                    or cdoc.get("backLayers")
+                    or cdoc.get("frontLayers")
+                ):
+                    return False
+            except Exception:
                 return False
         for url in (manifest.get("emotions2d") or {}).values():
-            if not self._json_has_schema(self._data_url_to_path(url), EMOTION2D_SCHEMA_VERSION):
+            ep2 = self._data_url_to_path(url)
+            if not self._json_has_schema(ep2, EMOTION2D_SCHEMA_VERSION):
+                return False
+            try:
+                e2doc = json.loads(ep2.read_text(encoding="utf-8"))  # type: ignore[union-attr]
+                e2parts = e2doc.get("parts") or []
+                if not isinstance(e2parts, list) or not e2parts or not any(
+                    isinstance(p, dict)
+                    and isinstance(p.get("url"), str)
+                    and (ep2.parent / Path(p["url"]).name).is_file()  # type: ignore[union-attr]
+                    and (ep2.parent / Path(p["url"]).name).stat().st_size > 0  # type: ignore[union-attr]
+                    for p in e2parts
+                ):
+                    return False
+            except Exception:
                 return False
 
         # 8. Live2D Cubism 4 (`model3.json` + `live2d_meta.json`)
@@ -780,11 +859,21 @@ class ExtractionScheduler:
                 if idx % 15 == 0 or idx == tot:
                     self._emit_job(job, "job_progress")
 
-            summary = extract_ui_pack(acc, self.cfg.shared_dir, force=force, progress_cb=_cb)
+            summary = extract_ui_pack(
+                acc,
+                self.cfg.shared_dir,
+                force=force,
+                progress_cb=_cb,
+                cancel_check=lambda: job.cancel_requested,
+                yield_cb=self._yield_to_p0,
+            )
 
         job.result_payload = summary
-        job.current_step = f"完成 ({summary.get('extracted', 0)} 新增, {summary.get('skippedCached', 0)} 已缓存)"
-        self.sse.publish({"type": "ui_pack_ready", "job": job.to_dict()})
+        if not summary.get("cancelled") and not job.cancel_requested:
+            job.current_step = f"完成 ({summary.get('extracted', 0)} 新增, {summary.get('skippedCached', 0)} 已缓存)"
+            self.sse.publish({"type": "ui_pack_ready", "job": job.to_dict()})
+        else:
+            job.current_step = "已取消"
 
     def _run_sync_meta_job(self, job: JobState, force_online: bool = False) -> None:
         job.current_step = "同步 Catalog 与 MasterData..."
@@ -853,15 +942,64 @@ class ExtractionScheduler:
             )
             targets = [ep for ep in targets if not ep["is_cached"]]
 
+        def _script_bundle_ids_for_episode(acc_inst: BundleAccessor, ep_obj: dict[str, Any]) -> list[int]:
+            bids: list[int] = []
+            for sid in ep_obj.get("scripts") or []:
+                pk = find_novel_script_key(acc_inst, sid)
+                if pk is not None:
+                    bid = acc_inst.keys.get(pk)
+                    if bid is not None and bid not in bids:
+                        bids.append(bid)
+            return bids
+
+        acc_batch: BundleAccessor | None = None
+        try:
+            acc_batch = self.get_accessor()
+        except Exception:
+            acc_batch = None
+
         job.total_steps = max(1, len(targets))
         for idx, ep in enumerate(targets, start=1):
             if job.cancel_requested:
                 return
             self._yield_to_p0()
+            if job.cancel_requested:
+                return
+
+            # Pre-warm the NEXT episode's script bundles in background without ever preempting P0
+            prewarm_thread: threading.Thread | None = None
+            if acc_batch is not None and idx < len(targets):
+                cur_bids = set(_script_bundle_ids_for_episode(acc_batch, ep))
+                next_bids = [
+                    b for b in _script_bundle_ids_for_episode(acc_batch, targets[idx]) if b not in cur_bids
+                ]
+                if next_bids:
+                    def _prewarm_next(bids_to_warm: list[int] = next_bids) -> None:
+                        try:
+                            assert acc_batch is not None
+                            acc_batch.prefetch_bundles(
+                                bids_to_warm,
+                                include_deps=True,
+                                cancel_check=lambda: job.cancel_requested or self._p0_count > 0,
+                            )
+                        except Exception:
+                            pass
+
+                    prewarm_thread = threading.Thread(
+                        target=_prewarm_next,
+                        name=f"p1-prewarm-{idx}",
+                        daemon=True,
+                    )
+                    prewarm_thread.start()
+
             job.completed_steps = idx - 1
             job.progress = ((idx - 1) / max(1, len(targets))) * 100.0
             job.current_step = f"离线提取 ({idx}/{len(targets)}): {ep.get('title_zh_hans') or ep['title_ja']}"
             self._emit_job(job, "job_progress")
-            self._run_episode_worker(ep["episode_uid"], ep["scripts"], force=False)
+            try:
+                self._run_episode_worker(ep["episode_uid"], ep["scripts"], force=False)
+            finally:
+                if prewarm_thread is not None:
+                    prewarm_thread.join(timeout=5.0)
             job.completed_steps = idx
             self.sse.publish({"type": "episode_ready", "episode_uid": ep["episode_uid"], "job": job.to_dict()})

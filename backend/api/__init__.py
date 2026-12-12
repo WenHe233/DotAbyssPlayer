@@ -148,6 +148,8 @@ class BackendContext:
             "hideNtr": s.hide_ntr,
             "hide_ntr": s.hide_ntr,
             "onlyTranslated": s.only_translated,
+            "downloadConcurrency": s.download_concurrency,
+            "download_concurrency": s.download_concurrency,
             "language": s.language,
             "llmApiBase": s.llm_api_base,
             "llmApiKey": s.llm_api_key,

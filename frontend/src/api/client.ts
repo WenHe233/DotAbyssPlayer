@@ -83,6 +83,12 @@ function normalizeNativeLang(raw: unknown): string | undefined {
   return s;
 }
 
+function normalizeDownloadConcurrency(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 8;
+  return Math.max(1, Math.min(64, Math.round(n)));
+}
+
 function normalizeTranslationSourceId(raw: unknown): TranslationSourceId {
   const s = String(raw ?? 'ztztfdsf').trim().toLowerCase();
   if (s === 's88037zz' || s === 'custom' || s === 'ztztfdsf') {
@@ -145,6 +151,9 @@ export function normalizeAppSettings(raw: Record<string, unknown> | AppSettings 
     translationRepoUrl: String(r.translationRepoUrl ?? r.translation_repo_url ?? ''),
     translationStats,
     platform: platformRaw !== undefined && platformRaw !== null ? String(platformRaw) : undefined,
+    downloadConcurrency: normalizeDownloadConcurrency(
+      r.downloadConcurrency ?? r.download_concurrency ?? 8
+    ),
     llmApiBase: String(r.llmApiBase ?? r.llm_api_base ?? ''),
     llmApiKey: String(r.llmApiKey ?? r.llm_api_key ?? ''),
     llmModel: String(r.llmModel ?? r.llm_model ?? 'gpt-4o-mini'),
@@ -163,6 +172,11 @@ function serializeSettingsPatch(patch: Partial<AppSettings>): Record<string, unk
   if (patch.hideNtr !== undefined) body.hide_ntr = patch.hideNtr;
   if (patch.translationSource !== undefined) body.translation_source = patch.translationSource;
   if (patch.translationRepoUrl !== undefined) body.translation_repo_url = patch.translationRepoUrl;
+  if (patch.downloadConcurrency !== undefined) {
+    const clamped = normalizeDownloadConcurrency(patch.downloadConcurrency);
+    body.downloadConcurrency = clamped;
+    body.download_concurrency = clamped;
+  }
   if (patch.llmApiBase !== undefined) body.llm_api_base = patch.llmApiBase;
   if (patch.llmApiKey !== undefined) body.llm_api_key = patch.llmApiKey;
   if (patch.llmModel !== undefined) body.llm_model = patch.llmModel;

@@ -99,6 +99,10 @@ export function SettingsModal({
   if (!open) return null;
 
   const isNonWindows = Boolean(draft.platform && draft.platform !== 'win32');
+  const activeConcurrency = Math.max(
+    1,
+    Math.min(64, Math.round(Number(draft.downloadConcurrency ?? 8) || 8))
+  );
   const activeTranslationSource: TranslationSourceId = draft.translationSource ?? 'ztztfdsf';
   const translationStats = draft.translationStats;
   const hasSyncedTranslations = Boolean(
@@ -314,6 +318,60 @@ export function SettingsModal({
                 <option value="android-dmm-r18">android-dmm-r18 (Android R18 通道)</option>
                 <option value="webgl-r18">webgl-r18 (WebGL R18 通道)</option>
               </select>
+            </div>
+
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
+                paddingTop: '4px',
+                borderTop: '1px solid var(--abyss-border-subtle)',
+                fontSize: '13px',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+                <span style={{ color: 'var(--abyss-text-secondary)' }}>在线下载并发数</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <div className="hub-lang-pill" role="group" aria-label="下载并发预设">
+                    {[4, 8, 16, 32].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        className={`hub-lang-btn${activeConcurrency === preset ? ' active' : ''}`}
+                        onClick={() => setDraft({ ...draft, downloadConcurrency: preset })}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                  <span
+                    className="ab-badge ab-badge-cyan"
+                    data-testid="download-concurrency-value"
+                    style={{ minWidth: '64px', justifyContent: 'center' }}
+                  >
+                    {activeConcurrency} 并发
+                  </span>
+                </div>
+              </div>
+              <input
+                type="range"
+                min="1"
+                max="64"
+                step="1"
+                aria-label="在线下载并发数"
+                value={activeConcurrency}
+                onInput={(e) => {
+                  const next = Math.max(
+                    1,
+                    Math.min(64, Math.round(Number((e.currentTarget as HTMLInputElement).value) || 8))
+                  );
+                  setDraft({ ...draft, downloadConcurrency: next });
+                }}
+              />
+              <div style={{ fontSize: '12px', color: 'var(--abyss-text-secondary)' }}>
+                纯在线模式自动并发预拉本话与图鉴资源（范围 1–64，默认 8；网络带宽充足时可适当调高）
+              </div>
             </div>
           </section>
 

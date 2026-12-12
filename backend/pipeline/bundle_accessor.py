@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import bisect
 import json
+import os
+import shutil
 import struct
 import threading
 import urllib.parse
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterable
 
 import lz4.block
 
@@ -357,6 +361,7 @@ class BundleAccessor:
         key_deps: dict[str, list[int]] | None = None,
         meta: dict[str, Any] | None = None,
         byte_lru_max_items: int = 48,
+        download_concurrency: int = 8,
     ) -> None:
         self.bundles = bundles
         self.keys = keys
@@ -364,6 +369,7 @@ class BundleAccessor:
         self.key_deps = key_deps or {}
         self.provider = provider
         self.meta = meta or {}
+        self.download_concurrency = max(1, min(64, int(download_concurrency)))
 
         self._lock = threading.RLock()
         self._byte_cache: dict[int, bytes] = {}
@@ -441,6 +447,130 @@ class BundleAccessor:
     def get_bundle_record(self, bundle_id: int) -> BundleRecord | None:
         return self.bundles.get(bundle_id)
 
+    def prefetch_bundles(
+        self,
+        bundle_ids: Iterable[int],
+        *,
+        include_deps: bool = True,
+        max_workers: int | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> dict[str, int]:
+        """
+        Concurrently pre-download missing bundles (and transitive `rec.deps` via BFS when `include_deps=True`)
+        directly to L2 CAS disk with zero RAM footprint.
+        Skips L1/L2 cached bundles, tolerates individual download failures, and respects `cancel_check`.
+        """
+        seen: set[int] = set()
+        expanded: list[int] = []
+        bfs_q: deque[int] = deque()
+
+        for raw_bid in bundle_ids:
+            try:
+                bid = int(raw_bid)
+            except (TypeError, ValueError):
+                continue
+            if bid in self.bundles and bid not in seen:
+                seen.add(bid)
+                expanded.append(bid)
+                if include_deps:
+                    bfs_q.append(bid)
+
+        if include_deps:
+            while bfs_q:
+                cur_bid = bfs_q.popleft()
+                cur_rec = self.bundles.get(cur_bid)
+                if cur_rec is None:
+                    continue
+                for dep_id in cur_rec.deps:
+                    if dep_id in self.bundles and dep_id not in seen:
+                        seen.add(dep_id)
+                        expanded.append(dep_id)
+                        bfs_q.append(dep_id)
+
+        stats: dict[str, int] = {
+            "total": len(expanded),
+            "cached": 0,
+            "downloaded": 0,
+            "failed": 0,
+            "cancelled": 0,
+        }
+        if not expanded:
+            return stats
+
+        pending: list[BundleRecord] = []
+        for bid in expanded:
+            rec = self.bundles[bid]
+            if self.provider.is_cached_locally(rec) is not None:
+                stats["cached"] += 1
+            else:
+                pending.append(rec)
+
+        if not pending:
+            return stats
+
+        if cancel_check is not None and cancel_check():
+            stats["cancelled"] = len(pending)
+            return stats
+
+        raw_workers = max_workers if max_workers is not None else self.download_concurrency
+        workers = max(1, min(64, int(raw_workers), len(pending)))
+
+        def _fetch_one(rec: BundleRecord) -> str:
+            if cancel_check is not None and cancel_check():
+                return "cancelled"
+            try:
+                return "downloaded" if self.provider.ensure_cached(rec) else "failed"
+            except Exception:
+                return "failed"
+
+        if workers == 1:
+            for idx, rec in enumerate(pending):
+                if cancel_check is not None and cancel_check():
+                    stats["cancelled"] += len(pending) - idx
+                    break
+                outcome = _fetch_one(rec)
+                stats[outcome] += 1
+            return stats
+
+        next_idx = 0
+        in_flight: set[Future[str]] = set()
+        cancelled_early = False
+
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="da-prefetch") as pool:
+            while next_idx < len(pending) and len(in_flight) < workers:
+                if cancel_check is not None and cancel_check():
+                    cancelled_early = True
+                    break
+                in_flight.add(pool.submit(_fetch_one, pending[next_idx]))
+                next_idx += 1
+
+            while in_flight:
+                done, in_flight = wait(
+                    in_flight,
+                    timeout=0.05 if cancel_check is not None else None,
+                    return_when=FIRST_COMPLETED,
+                )
+                for fut in done:
+                    try:
+                        outcome = fut.result()
+                    except Exception:
+                        outcome = "failed"
+                    stats[outcome] += 1
+
+                if not cancelled_early and cancel_check is not None and cancel_check():
+                    cancelled_early = True
+
+                while not cancelled_early and next_idx < len(pending) and len(in_flight) < workers:
+                    if cancel_check is not None and cancel_check():
+                        cancelled_early = True
+                        break
+                    in_flight.add(pool.submit(_fetch_one, pending[next_idx]))
+                    next_idx += 1
+
+        if cancelled_early and next_idx < len(pending):
+            stats["cancelled"] += len(pending) - next_idx
+        return stats
+
     def _index_bundle_cabs_locked(self, bundle_id: int, raw: bytes) -> None:
         if bundle_id in self._bundle_cabs_indexed:
             return
@@ -516,6 +646,7 @@ class BundleAccessor:
         cls,
         catalog_index_path: Path,
         provider: MultiSourceProvider,
+        download_concurrency: int = 8,
     ) -> BundleAccessor:
         doc = json.loads(catalog_index_path.read_text(encoding="utf-8"))
         base_url = doc.get("baseUrl") or ""
@@ -545,7 +676,14 @@ class BundleAccessor:
             "catalogHash": doc.get("catalogHash", ""),
             "baseUrl": base_url,
         }
-        return cls(bundles=bundles, keys=keys, provider=provider, key_deps=key_deps, meta=meta)
+        return cls(
+            bundles=bundles,
+            keys=keys,
+            provider=provider,
+            key_deps=key_deps,
+            meta=meta,
+            download_concurrency=download_concurrency,
+        )
 
     @classmethod
     def from_binary_catalog(
@@ -555,6 +693,7 @@ class BundleAccessor:
         base_url: str = "",
         asset_version: str = "",
         profile: str = "windows-dmm-r18",
+        download_concurrency: int = 8,
     ) -> BundleAccessor:
         if not base_url and asset_version:
             base_url = DEFAULT_WINDOWS_R18_CDN_BASE.format(version=asset_version)
@@ -564,22 +703,30 @@ class BundleAccessor:
             profile=profile,
             asset_version=asset_version,
         )
-        return cls(bundles=bundles, keys=keys, provider=provider, key_deps=key_deps, meta=meta)
+        return cls(
+            bundles=bundles,
+            keys=keys,
+            provider=provider,
+            key_deps=key_deps,
+            meta=meta,
+            download_concurrency=download_concurrency,
+        )
 
     @classmethod
     def from_config(cls, cfg: ConfigManager | None = None, allow_network: bool = True) -> BundleAccessor:
         cfg = cfg or get_config()
         s = cfg.settings
+        concurrency = max(1, min(64, int(s.download_concurrency)))
         provider = MultiSourceProvider(
             cas_dir=cfg.cas_dir,
             caches_dir=s.resolved_caches_dir(),
             use_local_client=s.use_local_client,
             allow_network=allow_network,
-            max_connections=max(2, s.download_concurrency),
+            max_connections=max(12, concurrency + 4),
         )
         cat_idx = cfg.meta_dir / "catalog_index.json"
         if cat_idx.is_file():
-            return cls.from_catalog_index(cat_idx, provider)
+            return cls.from_catalog_index(cat_idx, provider, download_concurrency=concurrency)
 
         # Fallback: check meta_dir/*.bin or LocalLow com.unity.addressables/*.bin
         asset_ver = ""
@@ -591,22 +738,50 @@ class BundleAccessor:
                 pass
 
         bin_candidates = sorted(cfg.meta_dir.glob("*.bin"), key=lambda p: p.stat().st_mtime, reverse=True)
+        from_locallow = False
         ll_dir = s.resolved_locallow_dir()
         if not bin_candidates and ll_dir is not None:
             aa_dir = ll_dir / "com.unity.addressables"
             if aa_dir.is_dir():
                 bin_candidates = sorted(aa_dir.glob("*.bin"), key=lambda p: p.stat().st_mtime, reverse=True)
-                for hp in aa_dir.glob("*.hash"):
-                    pass
+                from_locallow = bool(bin_candidates)
         if not bin_candidates:
             raise FileNotFoundError(
                 f"No catalog_index.json in {cfg.meta_dir} and no local Addressables .bin catalog found."
             )
         if not asset_ver:
             asset_ver = "15636"
+
+        chosen_bin = bin_candidates[0]
+        # Atomically cache LocalLow `.bin` (and `assetVersion`) into `cfg.meta_dir/` so switching
+        # to pure online mode (`use_local_client=False`) keeps working immediately with zero 500 errors.
+        if from_locallow:
+            try:
+                cfg.meta_dir.mkdir(parents=True, exist_ok=True)
+                dst_bin = cfg.meta_dir / chosen_bin.name
+                if not dst_bin.is_file():
+                    tmp_bin = cfg.meta_dir / f"{chosen_bin.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                    try:
+                        shutil.copyfile(chosen_bin, tmp_bin)
+                        os.replace(tmp_bin, dst_bin)
+                    finally:
+                        tmp_bin.unlink(missing_ok=True)
+                if not maint_path.is_file():
+                    tmp_m = maint_path.with_name(f"{maint_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                    try:
+                        tmp_m.write_text(json.dumps({"assetVersion": asset_ver}, ensure_ascii=False, indent=2), encoding="utf-8")
+                        os.replace(tmp_m, maint_path)
+                    finally:
+                        tmp_m.unlink(missing_ok=True)
+                if dst_bin.is_file():
+                    chosen_bin = dst_bin
+            except OSError:
+                pass
+
         return cls.from_binary_catalog(
-            bin_candidates[0],
+            chosen_bin,
             provider=provider,
             asset_version=asset_ver,
             profile=s.profile,
+            download_concurrency=concurrency,
         )
