@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 
 namespace DotAbyssClient;
@@ -16,74 +18,12 @@ internal static class Program
                 return 0;
             }
 
-            var profile = AssetProfile.FromName(options.ProfileName);
-            var outputRoot = options.OutputDirectory ?? Path.Combine("workspace", "bundles", profile.Name);
-            var catalogDir = options.CatalogDirectory ?? Path.Combine(outputRoot, "_catalog");
-
-            using var client = new DotAbyssClient(options.AppKey);
-            var version = options.Version;
-            if (string.IsNullOrWhiteSpace(version))
+            return options.Command switch
             {
-                var maintenance = await client.GetMaintenanceAsync(profile, options.AppVersion);
-                version = maintenance.GetVersion(profile.AssetVersionKey);
-                Console.WriteLine($"Resolved {profile.AssetVersionKey}: {version}");
-                Directory.CreateDirectory(catalogDir);
-                await File.WriteAllTextAsync(
-                    Path.Combine(catalogDir, "maintenance.json"),
-                    JsonSerializer.Serialize(maintenance.Raw, JsonOptions.Pretty));
-            }
-
-            var baseUrl = profile.BuildAddressablesBaseUrl(version);
-            var catalogInfo = await client.FetchCatalogAsync(
-                profile,
-                version,
-                catalogDir,
-                options.CatalogName,
-                options.OverwriteCatalog);
-
-            Console.WriteLine($"Reading catalog: {catalogInfo.CatalogPath}");
-            var catalog = CatalogParser.Parse(catalogInfo.CatalogPath);
-            CatalogWriter.WriteSummary(catalog, Path.Combine(catalogDir, $"{options.CatalogName}.summary.json"));
-            if (options.WriteCatalogJson)
-                CatalogWriter.WriteJson(catalog, Path.Combine(catalogDir, $"{options.CatalogName}.extracted.json"));
-
-            var manager = new AssetManager(new AssetDownloadSettings
-            {
-                OutputDirectory = outputRoot,
-                ParallelDownloads = options.ParallelDownloads,
-                Retries = options.Retries,
-                Overwrite = options.OverwriteBundles,
-                IncludeLocal = options.IncludeLocal
-            });
-
-            var bundles = manager.BuildBundleList(catalog, baseUrl);
-            if (options.Limit is { } limit && limit < bundles.Count)
-                bundles = bundles.Take(limit).ToList();
-
-            Directory.CreateDirectory(outputRoot);
-            var manifestPath = Path.Combine(outputRoot, "download_manifest.tsv");
-            AssetManager.WriteManifest(bundles, manifestPath);
-
-            var totalBytes = bundles.Sum(b => b.ExpectedSize);
-            Console.WriteLine($"Profile: {profile.Name}");
-            Console.WriteLine($"Base URL: {baseUrl}");
-            Console.WriteLine($"Catalog hash: {catalogInfo.Hash}");
-            Console.WriteLine($"Bundles: {bundles.Count.ToString(CultureInfo.InvariantCulture)}");
-            Console.WriteLine($"Expected size: {Format.Bytes(totalBytes)}");
-            Console.WriteLine($"Output: {outputRoot}");
-            Console.WriteLine($"Manifest: {manifestPath}");
-
-            if (options.DryRun)
-                return 0;
-
-            var summary = await manager.DownloadAsync(bundles);
-            Console.WriteLine($"Downloaded: {summary.Downloaded.ToString(CultureInfo.InvariantCulture)}");
-            Console.WriteLine($"Skipped: {summary.Skipped.ToString(CultureInfo.InvariantCulture)}");
-            Console.WriteLine($"Failed: {summary.Failed.ToString(CultureInfo.InvariantCulture)}");
-            if (summary.Failed > 0)
-                Console.WriteLine($"Failures: {Path.Combine(outputRoot, "download_failures.tsv")}");
-
-            return summary.Failed == 0 ? 0 : 1;
+                AppCommand.SyncMeta => await RunSyncMetaAsync(options),
+                AppCommand.Download => await RunDownloadAsync(options),
+                _ => throw new ArgumentOutOfRangeException(nameof(options.Command))
+            };
         }
         catch (Exception ex)
         {
@@ -92,14 +32,191 @@ internal static class Program
             return 1;
         }
     }
+
+    private static async Task<int> RunSyncMetaAsync(AppOptions options)
+    {
+        var profile = AssetProfile.FromName(options.ProfileName);
+        var metaDir = Path.GetFullPath(options.OutputDirectory ?? Path.Combine("workspace", "meta"));
+        var catalogCacheDir = Path.GetFullPath(options.CatalogDirectory ?? Path.Combine(metaDir, "_catalog"));
+        Directory.CreateDirectory(metaDir);
+        Directory.CreateDirectory(catalogCacheDir);
+
+        using var client = new DotAbyssClient(options.AppKey);
+        var maintenance = await client.GetMaintenanceAsync(profile, options.AppVersion, options.AppHash);
+
+        var assetVersion = !string.IsNullOrWhiteSpace(options.Version)
+            ? options.Version
+            : maintenance.GetVersion(profile.AssetVersionKey);
+        var masterVersion = !string.IsNullOrWhiteSpace(options.MasterVersion)
+            ? options.MasterVersion
+            : maintenance.GetMasterVersion();
+
+        Console.WriteLine($"Profile: {profile.Name}");
+        Console.WriteLine($"Resolved {profile.AssetVersionKey}: {assetVersion}");
+        Console.WriteLine($"Resolved masterVersion (resource): {masterVersion}");
+        Console.WriteLine($"Local client mode: {(options.NoLocalClient ? "disabled (--no-local-client)" : options.ClientDirectory)}");
+
+        // 1. Write maintenance.json
+        var maintenancePath = Path.Combine(metaDir, "maintenance.json");
+        var enrichedMaintenance = maintenance.BuildEnrichedJson(profile.Name, profile.AssetVersionKey, assetVersion, masterVersion);
+        await WriteUtf8FileAtomicallyAsync(
+            maintenancePath,
+            JsonSerializer.Serialize(enrichedMaintenance, JsonOptions.Pretty));
+
+        // 2. Fetch or reuse catalog_1.bin -> parse -> write catalog_index.json
+        var catalogInfo = await client.FetchCatalogAsync(
+            profile,
+            assetVersion,
+            catalogCacheDir,
+            options.CatalogName,
+            options.OverwriteCatalog,
+            allowLocalClientCache: !options.NoLocalClient);
+
+        Console.WriteLine($"Parsing catalog ({catalogInfo.Source}): {catalogInfo.CatalogPath}");
+        var catalog = CatalogParser.Parse(catalogInfo.CatalogPath);
+        var catalogIndexPath = Path.Combine(metaDir, "catalog_index.json");
+        var catalogIndex = CatalogWriter.WriteCatalogIndex(
+            catalog,
+            profile,
+            assetVersion,
+            catalogInfo.Hash,
+            catalogInfo.BaseUrl,
+            options.IncludeLocal,
+            catalogIndexPath);
+
+        if (options.WriteCatalogJson)
+            CatalogWriter.WriteJson(catalog, Path.Combine(catalogCacheDir, $"{options.CatalogName}.extracted.json"));
+
+        // 3. Sync masterdata.msgpack (local DownloadCache exact match first, online CDN fallback)
+        var masterDataPath = Path.Combine(metaDir, "masterdata.msgpack");
+        var masterResult = await client.SyncMasterDataAsync(
+            profile,
+            masterVersion,
+            masterDataPath,
+            options.AppHash,
+            allowLocalClientCache: !options.NoLocalClient,
+            overwrite: true);
+
+        Console.WriteLine($"Wrote maintenance.json: {maintenancePath}");
+        Console.WriteLine($"Wrote catalog_index.json: {catalogIndexPath} (bundles={catalogIndex.Bundles.Count}, keys={catalogIndex.Keys.Count})");
+        Console.WriteLine($"Wrote masterdata.msgpack: {masterResult.OutputPath} ({Format.Bytes(masterResult.ByteLength)}, source={masterResult.Source})");
+        return 0;
+    }
+
+    private static async Task<int> RunDownloadAsync(AppOptions options)
+    {
+        var profile = AssetProfile.FromName(options.ProfileName);
+        var outputRoot = options.OutputDirectory ?? Path.Combine("workspace", "bundles", profile.Name);
+        var catalogDir = options.CatalogDirectory ?? Path.Combine(outputRoot, "_catalog");
+
+        using var client = new DotAbyssClient(options.AppKey);
+        var version = options.Version;
+        if (string.IsNullOrWhiteSpace(version))
+        {
+            var maintenance = await client.GetMaintenanceAsync(profile, options.AppVersion, options.AppHash);
+            version = maintenance.GetVersion(profile.AssetVersionKey);
+            var masterVersion = maintenance.GetMasterVersion();
+            Console.WriteLine($"Resolved {profile.AssetVersionKey}: {version} (masterVersion={masterVersion})");
+            Directory.CreateDirectory(catalogDir);
+            var enriched = maintenance.BuildEnrichedJson(profile.Name, profile.AssetVersionKey, version, masterVersion);
+            await WriteUtf8FileAtomicallyAsync(
+                Path.Combine(catalogDir, "maintenance.json"),
+                JsonSerializer.Serialize(enriched, JsonOptions.Pretty));
+        }
+
+        var baseUrl = profile.BuildAddressablesBaseUrl(version);
+        var catalogInfo = await client.FetchCatalogAsync(
+            profile,
+            version,
+            catalogDir,
+            options.CatalogName,
+            options.OverwriteCatalog,
+            allowLocalClientCache: !options.NoLocalClient);
+
+        Console.WriteLine($"Reading catalog ({catalogInfo.Source}): {catalogInfo.CatalogPath}");
+        var catalog = CatalogParser.Parse(catalogInfo.CatalogPath);
+        CatalogWriter.WriteSummary(catalog, Path.Combine(catalogDir, $"{options.CatalogName}.summary.json"));
+        CatalogWriter.WriteCatalogIndex(
+            catalog,
+            profile,
+            version,
+            catalogInfo.Hash,
+            baseUrl,
+            options.IncludeLocal,
+            Path.Combine(catalogDir, "catalog_index.json"));
+        if (options.WriteCatalogJson)
+            CatalogWriter.WriteJson(catalog, Path.Combine(catalogDir, $"{options.CatalogName}.extracted.json"));
+
+        var manager = new AssetManager(new AssetDownloadSettings
+        {
+            OutputDirectory = outputRoot,
+            ClientDirectory = options.ClientDirectory,
+            AllowLocalClientCache = !options.NoLocalClient,
+            ParallelDownloads = options.ParallelDownloads,
+            Retries = options.Retries,
+            Overwrite = options.OverwriteBundles,
+            IncludeLocal = options.IncludeLocal
+        });
+
+        var bundles = manager.BuildBundleList(catalog, baseUrl);
+        if (options.Limit is { } limit && limit < bundles.Count)
+            bundles = bundles.Take(limit).ToList();
+
+        Directory.CreateDirectory(outputRoot);
+        var manifestPath = Path.Combine(outputRoot, "download_manifest.tsv");
+        AssetManager.WriteManifest(bundles, manifestPath);
+
+        var totalBytes = bundles.Sum(b => b.ExpectedSize);
+        Console.WriteLine($"Profile: {profile.Name}");
+        Console.WriteLine($"Base URL: {baseUrl}");
+        Console.WriteLine($"Catalog hash: {catalogInfo.Hash}");
+        Console.WriteLine($"Bundles: {bundles.Count.ToString(CultureInfo.InvariantCulture)}");
+        Console.WriteLine($"Expected size: {Format.Bytes(totalBytes)}");
+        Console.WriteLine($"Output (CAS): {outputRoot}");
+        Console.WriteLine($"Manifest: {manifestPath}");
+
+        if (options.DryRun)
+            return 0;
+
+        var summary = await manager.DownloadAsync(bundles);
+        Console.WriteLine($"Downloaded: {summary.Downloaded.ToString(CultureInfo.InvariantCulture)} (reused local cache: {summary.ReusedLocal.ToString(CultureInfo.InvariantCulture)})");
+        Console.WriteLine($"Skipped: {summary.Skipped.ToString(CultureInfo.InvariantCulture)}");
+        Console.WriteLine($"Failed: {summary.Failed.ToString(CultureInfo.InvariantCulture)}");
+        if (summary.Failed > 0)
+            Console.WriteLine($"Failures: {Path.Combine(outputRoot, "download_failures.tsv")}");
+
+        return summary.Failed == 0 ? 0 : 1;
+    }
+
+    private static async Task WriteUtf8FileAtomicallyAsync(string path, string content)
+    {
+        var fullPath = Path.GetFullPath(path);
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+        var tmpPath = fullPath + ".tmp";
+        await File.WriteAllTextAsync(tmpPath, content, new UTF8Encoding(false));
+        if (File.Exists(fullPath))
+            File.Delete(fullPath);
+        File.Move(tmpPath, fullPath);
+    }
+}
+
+internal enum AppCommand
+{
+    Download,
+    SyncMeta
 }
 
 internal sealed class AppOptions
 {
-    public string ProfileName { get; private set; } = "android-dmm-r18";
-    public string AppVersion { get; private set; } = "1.1.2";
-    public string AppKey { get; private set; } = "base64:b5RHgCQ66Glhlru9WV5Koc5SulPDiWZ44K0+dCeVTn0=";
+    public AppCommand Command { get; private set; } = AppCommand.Download;
+    public string ProfileName { get; private set; } = AssetProfile.DefaultProfileName;
+    public string AppVersion { get; private set; } = DotAbyssClient.DefaultAppVersion;
+    public string AppHash { get; private set; } = DotAbyssClient.DefaultAppHash;
+    public string AppKey { get; private set; } = DotAbyssClient.DefaultAppKey;
+    public string ClientDirectory { get; private set; } = DotAbyssClient.GetDefaultClientDirectory();
+    public bool NoLocalClient { get; private set; }
     public string? Version { get; private set; }
+    public string? MasterVersion { get; private set; }
     public string? OutputDirectory { get; private set; }
     public string? CatalogDirectory { get; private set; }
     public string CatalogName { get; private set; } = "catalog_1";
@@ -116,7 +233,25 @@ internal sealed class AppOptions
     public static AppOptions Parse(string[] args)
     {
         var options = new AppOptions();
-        var start = args.Length > 0 && string.Equals(args[0], "download", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+        var start = 0;
+
+        if (args.Length > 0 && !args[0].StartsWith("-", StringComparison.Ordinal))
+        {
+            if (string.Equals(args[0], "download", StringComparison.OrdinalIgnoreCase))
+            {
+                options.Command = AppCommand.Download;
+                start = 1;
+            }
+            else if (string.Equals(args[0], "sync-meta", StringComparison.OrdinalIgnoreCase))
+            {
+                options.Command = AppCommand.SyncMeta;
+                start = 1;
+            }
+            else
+            {
+                throw new ArgumentException($"Unknown subcommand: {args[0]}. Expected 'sync-meta' or 'download'.");
+            }
+        }
 
         for (var i = start; i < args.Length; i++)
         {
@@ -133,11 +268,23 @@ internal sealed class AppOptions
                 case "--app-version":
                     options.AppVersion = RequireValue(arg, args, ref i);
                     break;
+                case "--app-hash":
+                    options.AppHash = RequireValue(arg, args, ref i);
+                    break;
                 case "--app-key":
                     options.AppKey = RequireValue(arg, args, ref i);
                     break;
+                case "--client-dir":
+                    options.ClientDirectory = RequireValue(arg, args, ref i);
+                    break;
+                case "--no-local-client":
+                    options.NoLocalClient = true;
+                    break;
                 case "--version":
                     options.Version = RequireValue(arg, args, ref i);
+                    break;
+                case "--master-version":
+                    options.MasterVersion = RequireValue(arg, args, ref i);
                     break;
                 case "-o":
                 case "--out":
@@ -188,17 +335,22 @@ internal sealed class AppOptions
     public static void PrintUsage()
     {
         Console.WriteLine("Usage:");
-        Console.WriteLine("  dotnet run --project src/DotAbyssClient -- download --profile android-dmm-r18 -o workspace/bundles/android-dmm-r18");
+        Console.WriteLine("  dotnet run --project src/DotAbyssClient -- sync-meta --profile windows-dmm-r18 --out workspace/meta");
+        Console.WriteLine("  dotnet run --project src/DotAbyssClient -- download --profile windows-dmm-r18 -o workspace/data");
         Console.WriteLine();
         Console.WriteLine("Options:");
-        Console.WriteLine("  --profile <name>        android-dmm-r18, android-dmm-normal, android-googleplay-normal, webgl-r18, webgl-normal");
-        Console.WriteLine("  --app-version <ver>     App version for maintenance lookup. Default: 1.1.2");
-        Console.WriteLine("  --app-key <key>         OlgBaseApi_AppKey. Default is production app key from runtime config");
-        Console.WriteLine("  --version <n>           Asset version override; skips maintenance lookup");
-        Console.WriteLine("  -o, --out <dir>         Output directory for nested bundle files");
-        Console.WriteLine("  --catalog-dir <dir>     Catalog cache directory. Default: <out>/_catalog");
-        Console.WriteLine("  --parallel <n>          Concurrent bundle downloads. Default: 8");
-        Console.WriteLine("  --retries <n>           Retries per file. Default: 3");
+        Console.WriteLine($"  --profile <name>        {string.Join(", ", AssetProfile.SupportedNames)} (default: {AssetProfile.DefaultProfileName})");
+        Console.WriteLine($"  --app-version <ver>     App version for maintenance lookup (default: {DotAbyssClient.DefaultAppVersion})");
+        Console.WriteLine("  --app-hash <hash>       Client build hash for maintenance & masterdata requests");
+        Console.WriteLine("  --app-key <key>         OlgBaseApi_AppKey override");
+        Console.WriteLine("  --client-dir <dir>      Local game client directory (default: ~/dotabyss_x_cl)");
+        Console.WriteLine("  --no-local-client       Disable local client & LocalLow cache reuse (pure online CDN mode)");
+        Console.WriteLine("  --version <n>           Asset version override");
+        Console.WriteLine("  --master-version <n>    MasterData resource version override");
+        Console.WriteLine("  -o, --out <dir>         Output directory (<meta_dir> for sync-meta, CAS root for download)");
+        Console.WriteLine("  --catalog-dir <dir>     Catalog cache directory (default: <out>/_catalog)");
+        Console.WriteLine("  --parallel <n>          Concurrent bundle downloads (default: 8)");
+        Console.WriteLine("  --retries <n>           Retries per file (default: 3)");
         Console.WriteLine("  --dry-run               Fetch/parse catalog and write manifest without downloading bundles");
         Console.WriteLine("  --limit <n>             Download only first n bundles");
         Console.WriteLine("  --overwrite-catalog     Redownload catalog even when cached");
@@ -252,6 +404,7 @@ internal static class JsonOptions
     public static readonly JsonSerializerOptions Pretty = new()
     {
         WriteIndented = true,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
 }
