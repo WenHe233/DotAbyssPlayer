@@ -1063,6 +1063,32 @@ def _classify_abyss_shader(
     return "UnlitMap"
 
 
+def _is_cached_prefab_scene_healthy(cached_doc: dict[str, Any], out_dir: Path) -> bool:
+    if not isinstance(cached_doc, dict) or cached_doc.get("schemaVersion") != DOT_SCENE_SCHEMA_VERSION:
+        return False
+    materials = cached_doc.get("materials")
+    if not isinstance(materials, list) or not materials:
+        return False
+    tex_dir = out_dir / "textures"
+    referenced_texs: list[str] = []
+    for mat in materials:
+        if not isinstance(mat, dict):
+            continue
+        tex_map = mat.get("textures")
+        if isinstance(tex_map, dict):
+            for fname in tex_map.values():
+                if isinstance(fname, str) and fname.strip():
+                    referenced_texs.append(fname.strip())
+    if referenced_texs:
+        for fname in referenced_texs:
+            fp = tex_dir / fname
+            if not fp.is_file() or fp.stat().st_size <= 0:
+                return False
+        return True
+    # Materials with zero extracted textures are only valid for pure screen-grab shaders (e.g. MultiGrab)
+    return all(isinstance(mat, dict) and mat.get("shader") == "MultiGrab" for mat in materials)
+
+
 def _extract_prefab_scene(
     accessor: BundleAccessor,
     primary_key: str,
@@ -1076,7 +1102,7 @@ def _extract_prefab_scene(
     if not force and stage_json_path.is_file():
         try:
             cached_doc = json.loads(stage_json_path.read_text(encoding="utf-8"))
-            if cached_doc.get("schemaVersion") == DOT_SCENE_SCHEMA_VERSION:
+            if _is_cached_prefab_scene_healthy(cached_doc, out_dir):
                 return cached_doc
         except Exception:
             pass
@@ -2657,7 +2683,19 @@ def extract_dot_emo(
         try:
             cached_emo = json.loads(emo_json_path.read_text(encoding="utf-8"))
             if cached_emo.get("schemaVersion") == DOT_EMO_SCHEMA_VERSION:
-                return {"id": clean_emo, "url": f"{url_prefix}/emo.json", "emo": cached_emo}
+                img_urls: list[str] = []
+                for uk in ("balloonUrl", "iconUrl"):
+                    uv = cached_emo.get(uk)
+                    if isinstance(uv, str) and uv.strip():
+                        img_urls.append(uv.strip())
+                for part in cached_emo.get("parts") or []:
+                    if isinstance(part, dict) and isinstance(part.get("url"), str) and part["url"].strip():
+                        img_urls.append(part["url"].strip())
+                if img_urls and all(
+                    (out_dir / Path(u).name).is_file() and (out_dir / Path(u).name).stat().st_size > 0
+                    for u in img_urls
+                ):
+                    return {"id": clean_emo, "url": f"{url_prefix}/emo.json", "emo": cached_emo}
         except Exception:
             pass
 
@@ -3180,7 +3218,20 @@ def extract_dot_balloons(
     if not force and meta_path.is_file():
         try:
             cached_doc = json.loads(meta_path.read_text(encoding="utf-8"))
-            if cached_doc.get("schemaVersion") == DOT_BALLOONS_SCHEMA_VERSION:
+            wins = cached_doc.get("windows")
+            if (
+                cached_doc.get("schemaVersion") == DOT_BALLOONS_SCHEMA_VERSION
+                and isinstance(wins, dict)
+                and len(wins) > 0
+                and all(
+                    isinstance(wcfg, dict)
+                    and isinstance(wcfg.get("baseUrl"), str)
+                    and wcfg["baseUrl"].strip()
+                    and (out_dir / Path(wcfg["baseUrl"]).name).is_file()
+                    and (out_dir / Path(wcfg["baseUrl"]).name).stat().st_size > 0
+                    for wcfg in wins.values()
+                )
+            ):
                 return cached_doc
         except Exception:
             pass

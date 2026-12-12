@@ -23,6 +23,7 @@ dist/
 dist-release/
 release-assets/
 build/DotAbyssBackend/
+build/backend/
 
 # LLM 凭据（含 api_key，切勿提交）；仅提交 config/llm.example.json 模板
 config/llm.json

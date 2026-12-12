@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import argparse
+import io
+import json
+import logging
 import mimetypes
 import multiprocessing
 import os
 import re
+import sys
 import threading
+import traceback
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 import UnityPy
 import uvicorn
@@ -35,6 +40,8 @@ mimetypes.add_type("application/octet-stream", ".skel")
 mimetypes.add_type("application/octet-stream", ".bin")
 mimetypes.add_type("text/plain", ".atlas")
 
+
+logger = logging.getLogger("dotabyss.main")
 
 _UI_LAZY_LOCK = threading.Lock()
 _UI_TARGET_MAP_CACHE: dict[int, dict[str, str]] = {}
@@ -137,7 +144,10 @@ def _try_lazy_extract_single_ui_icon(ctx: BackendContext, rel_path: str, dest_fi
             if best_img is not None:
                 _save_image(best_img, dest_file, fmt="PNG")
                 return True
-        except Exception:
+        except Exception as exc:
+            msg = f"[ui-lazy-extract] failed for {rel_path} (pk={pk}): {exc!r}"
+            logger.warning(msg)
+            print(msg, file=sys.stderr, flush=True)
             return False
     return False
 
@@ -287,17 +297,114 @@ def create_app(
     return app
 
 
+def run_self_test() -> dict[str, Any]:
+    """
+    Verify all critical native libraries, image decoders (BC7/DXT5/ASTC), encoders (PNG/WebP),
+    audio backend (libsndfile), OpenCC, CA bundle, and frozen frontend assets.
+    """
+    import astc_encoder
+    import certifi
+    import etcpak
+    import fmod_toolkit
+    import fmod_toolkit.importer
+    import opencc
+    import soundfile
+    import texture2ddecoder
+    from PIL import Image
+    from UnityPy.enums import TextureFormat
+    from UnityPy.export import Texture2DConverter
+
+    fmod_lib_path = Path(fmod_toolkit.importer.get_fmod_path_for_system())
+    if not fmod_lib_path.is_file():
+        raise RuntimeError(f"fmod_toolkit native library missing: {fmod_lib_path}")
+    fmod_toolkit.importer.import_pyfmodex()
+
+    libsndfile_ver = str(getattr(soundfile, "__libsndfile_version__", "") or "").strip()
+    if not libsndfile_ver:
+        raise RuntimeError("soundfile.__libsndfile_version__ is empty")
+
+    converted = opencc.OpenCC("s2t").convert("简体")
+    if converted != "簡體":
+        raise RuntimeError(f"OpenCC s2t mismatch: expected '簡體', got {converted!r}")
+
+    ca_bundle = Path(certifi.where())
+    if not ca_bundle.is_file():
+        raise RuntimeError(f"certifi CA bundle missing: {ca_bundle}")
+
+    decoded_formats: list[str] = []
+    synthetic_block = b"\x00" * 16
+    for fmt in (TextureFormat.BC7, TextureFormat.DXT5, TextureFormat.ASTC_RGBA_4x4):
+        img = Texture2DConverter.parse_image_data(synthetic_block, 4, 4, fmt, (6000, 3, 8, 1), 0)
+        if not isinstance(img, Image.Image) or img.size != (4, 4) or img.mode != "RGBA":
+            raise RuntimeError(
+                f"Unexpected decoded image for {fmt.name}: type={type(img).__name__}, "
+                f"size={getattr(img, 'size', None)}, mode={getattr(img, 'mode', None)}"
+            )
+
+        png_buf = io.BytesIO()
+        img.save(png_buf, format="PNG")
+        png_bytes = png_buf.getvalue()
+        if not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise RuntimeError(f"Invalid PNG header produced for {fmt.name}")
+
+        webp_buf = io.BytesIO()
+        img.save(webp_buf, format="WEBP")
+        webp_bytes = webp_buf.getvalue()
+        if not (webp_bytes.startswith(b"RIFF") and webp_bytes[8:12] == b"WEBP"):
+            raise RuntimeError(f"Invalid WEBP header produced for {fmt.name}")
+
+        decoded_formats.append(fmt.name)
+
+    frozen = bool(getattr(sys, "frozen", False))
+    frontend_dist = _locate_frontend_dist(get_config())
+    if frozen and (frontend_dist is None or not (frontend_dist / "index.html").is_file()):
+        raise RuntimeError(f"Frozen build missing frontend/dist/index.html (resolved={frontend_dist})")
+
+    return {
+        "ok": True,
+        "frozen": frozen,
+        "unitypy": str(getattr(UnityPy, "__version__", "")),
+        "fmod_path": str(fmod_toolkit.importer.get_fmod_path_for_system() or ""),
+        "modules": [
+            fmod_toolkit.__name__,
+            texture2ddecoder.__name__,
+            etcpak.__name__,
+            astc_encoder.__name__,
+        ],
+        "libsndfile": libsndfile_ver,
+        "opencc": converted,
+        "certifi": str(ca_bundle),
+        "decoded_formats": decoded_formats,
+        "frontend_dist": str(frontend_dist) if frontend_dist else None,
+    }
+
+
 def main() -> None:
     multiprocessing.freeze_support()
     parser = argparse.ArgumentParser(description="DotAbyssPlayer FastAPI Backend v2")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8777)
     parser.add_argument("--data-dir", default=os.environ.get("DOTABYSS_DATA_DIR", ""))
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run bundled native codec / UnityPy / soundfile / OpenCC / frontend self-test and exit.",
+    )
     args = parser.parse_args()
 
     data_dir = Path(args.data_dir).resolve() if args.data_dir else None
     if data_dir is not None:
         os.environ["DOTABYSS_DATA_DIR"] = str(data_dir)
+
+    if args.self_test:
+        try:
+            summary = run_self_test()
+            print(json.dumps(summary, ensure_ascii=True, indent=2), flush=True)
+            sys.exit(0)
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+            sys.exit(1)
+
     app = create_app(data_dir=data_dir)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 

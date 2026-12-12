@@ -177,7 +177,13 @@ def extract_charastand(
     if not force and manifest_path.is_file():
         try:
             cached_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if cached_doc.get("schemaVersion") == CHARASTAND_SCHEMA_VERSION:
+            has_visual_layers = bool(
+                cached_doc.get("baseLayers")
+                or cached_doc.get("faces")
+                or cached_doc.get("backLayers")
+                or cached_doc.get("frontLayers")
+            )
+            if cached_doc.get("schemaVersion") == CHARASTAND_SCHEMA_VERSION and has_visual_layers:
                 return f"{url_prefix}/manifest.json"
         except Exception:
             pass
@@ -511,7 +517,15 @@ def extract_emotion2d(
     if not force and emo_json_path.is_file():
         try:
             cached_emo = json.loads(emo_json_path.read_text(encoding="utf-8"))
-            if cached_emo.get("schemaVersion") == EMOTION2D_SCHEMA_VERSION:
+            cached_parts = cached_emo.get("parts") or []
+            has_part_tex = isinstance(cached_parts, list) and len(cached_parts) > 0 and any(
+                isinstance(p, dict)
+                and isinstance(p.get("url"), str)
+                and (out_dir / Path(p["url"]).name).is_file()
+                and (out_dir / Path(p["url"]).name).stat().st_size > 0
+                for p in cached_parts
+            )
+            if cached_emo.get("schemaVersion") == EMOTION2D_SCHEMA_VERSION and has_part_tex:
                 return f"{url_prefix}/emotion.json"
         except Exception:
             pass

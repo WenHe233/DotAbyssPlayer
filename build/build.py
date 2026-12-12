@@ -25,6 +25,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import zipfile
@@ -345,7 +346,18 @@ def stage_backend(target_os: str) -> None:
     if probe.returncode != 0:
         run_cmd([py, "-m", "pip", "install", "--quiet", "--upgrade", "pyinstaller"])
 
-    run_cmd([py, "-m", "PyInstaller", "--noconfirm", "--clean", "build/backend.spec"])
+    run_cmd(
+        [
+            py,
+            "-m",
+            "PyInstaller",
+            "--noconfirm",
+            "--clean",
+            "--workpath",
+            str(BUILD_DIR / "_pyinstaller"),
+            "build/backend.spec",
+        ]
+    )
 
     dist_backend = REPO_ROOT / "dist" / "DotAbyssBackend"
     if not dist_backend.is_dir():
@@ -356,7 +368,16 @@ def stage_backend(target_os: str) -> None:
 
     backend_exe = RESOURCES_BACKEND / ("DotAbyssBackend.exe" if target_os == "windows" else "DotAbyssBackend")
     chmod_executable(backend_exe)
+    ad_hoc_codesign(backend_exe)
     print(f"  copied {dist_backend} -> {RESOURCES_BACKEND}", flush=True)
+
+    # Hard gate: verify frozen backend can import fmod_toolkit/UnityPy, decode BC7/DXT5/ASTC,
+    # encode PNG/WebP, load libsndfile/OpenCC/certifi, and locate bundled frontend/dist/index.html.
+    print("  running frozen backend --self-test gate...", flush=True)
+    with tempfile.TemporaryDirectory(prefix="dotabyss_selftest_") as tmp_data:
+        test_env = os.environ.copy()
+        test_env["DOTABYSS_DATA_DIR"] = tmp_data
+        run_cmd([str(backend_exe), "--self-test"], cwd=RESOURCES_BACKEND, env=test_env)
 
 
 def resolve_tauri_cmd(env: dict[str, str]) -> list[str]:
