@@ -1,23 +1,203 @@
-// DotAbyss desktop shell (Tauri v2).
+// DotAbyss desktop shell (Tauri v2, Windows / macOS / Linux).
 //
 // Responsibilities:
-//   * pick a free localhost port and spawn the Python backend sidecar (packaged exe, or
-//     `python scripts/serve_advplayer.py` in dev), passing it the data dir + tool paths;
-//   * wait for the backend's /healthz, then navigate the WebView to it (a spinner shows
-//     until then);
-//   * system tray (show / quit) + kill the backend child on exit;
-//   * an `enable_long_paths` command the first-run wizard can call (elevated reg write).
+//   * pick a free localhost port and spawn the Python FastAPI backend sidecar
+//     (packaged DotAbyssBackend[.exe], or `python -m backend.main` in dev),
+//     passing it the data dir + tool paths;
+//   * ensure zero orphan child processes on exit/crash:
+//     - Windows: bind child to a Win32 Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+//     - Unix (macOS / Linux): spawn in its own process group via `setsid()` and send
+//       SIGTERM -> wait -> SIGKILL to `-pgid` on shutdown and Drop;
+//   * wait for the backend's /healthz, then navigate the WebView to it;
+//   * system tray (show / quit).
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use tauri::{Manager, RunEvent, WebviewWindow};
 
-struct Backend(Mutex<Option<Child>>);
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::ptr::null;
+
+    type Handle = *mut c_void;
+    type Bool = i32;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            h_job: Handle,
+            job_object_information_class: i32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> Bool;
+        fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> Bool;
+        fn CloseHandle(h_object: Handle) -> Bool;
+    }
+
+    /// Owns a Win32 Job Object handle that kills all assigned processes when closed.
+    pub struct ProcessJob(isize);
+
+    impl ProcessJob {
+        pub fn bind(child: &Child) -> Option<Self> {
+            unsafe {
+                let job = CreateJobObjectW(null(), null());
+                if job.is_null() {
+                    return None;
+                }
+
+                let mut info: JobObjectExtendedLimitInformation = zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+                let ok = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if ok == 0 {
+                    let _ = CloseHandle(job);
+                    return None;
+                }
+
+                let assigned = AssignProcessToJobObject(job, child.as_raw_handle() as Handle);
+                if assigned == 0 {
+                    let _ = CloseHandle(job);
+                    return None;
+                }
+
+                Some(Self(job as isize))
+            }
+        }
+    }
+
+    impl Drop for ProcessJob {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    let _ = CloseHandle(self.0 as Handle);
+                }
+                self.0 = 0;
+            }
+        }
+    }
+}
+
+struct BackendProcess {
+    child: Child,
+    #[cfg(windows)]
+    job: Option<win_job::ProcessJob>,
+    #[cfg(unix)]
+    pgid: libc::pid_t,
+}
+
+impl BackendProcess {
+    fn terminate(&mut self) {
+        #[cfg(unix)]
+        {
+            if self.pgid > 0 {
+                let pgid = self.pgid;
+                self.pgid = 0;
+                unsafe {
+                    let _ = libc::kill(-pgid, libc::SIGTERM);
+                }
+                let mut exited = false;
+                for _ in 0..30 {
+                    if matches!(self.child.try_wait(), Ok(Some(_))) {
+                        exited = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if !exited {
+                    unsafe {
+                        let _ = libc::kill(-pgid, libc::SIGKILL);
+                    }
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            // Dropping `ProcessJob` closes the Win32 Job Object handle and immediately
+            // terminates the entire child process tree.
+            let _ = self.job.take();
+        }
+    }
+}
+
+impl Drop for BackendProcess {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+struct Backend(Mutex<Option<BackendProcess>>);
+
+#[cfg(unix)]
+fn ensure_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mode = meta.permissions().mode();
+        if (mode & 0o111) != 0o111 {
+            let mut perms = meta.permissions();
+            perms.set_mode(mode | 0o755);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn ensure_executable(_path: &Path) {}
 
 /// Bind :0 to grab a free port from the OS, then release it for the child to reuse.
 fn free_port() -> u16 {
@@ -27,12 +207,13 @@ fn free_port() -> u16 {
         .unwrap_or(8777)
 }
 
-/// Look for a bundled resource across candidate roots: the Tauri resource dir (NSIS
-/// install) and the exe's own directory (portable layout).
+/// Look for a bundled resource across candidate roots: the Tauri resource dir (NSIS/DMG/AppImage/deb)
+/// and the executable's own directory (portable layout).
 fn resource_file(app: &tauri::AppHandle, rel: &str) -> Option<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Ok(r) = app.path().resource_dir() {
-        roots.push(r);
+        roots.push(r.clone());
+        roots.push(r.join("resources"));
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -42,7 +223,7 @@ fn resource_file(app: &tauri::AppHandle, rel: &str) -> Option<PathBuf> {
     roots.into_iter().map(|r| r.join(rel)).find(|p| p.exists())
 }
 
-/// Resolve the backend command: bundled PyInstaller exe if present, else dev Python.
+/// Resolve the backend command: bundled PyInstaller exe if present, else dev Python (`-m backend.main`).
 fn backend_command(app: &tauri::AppHandle) -> Command {
     let backend_rel = if cfg!(windows) {
         "backend/DotAbyssBackend.exe"
@@ -50,9 +231,10 @@ fn backend_command(app: &tauri::AppHandle) -> Command {
         "backend/DotAbyssBackend"
     };
     if let Some(exe) = resource_file(app, backend_rel) {
+        ensure_executable(&exe);
         return Command::new(exe);
     }
-    // Dev fallback: run the source server with the repo's venv/python.
+    // Dev fallback: run the modular FastAPI backend with the repo's venv/python.
     let repo = repo_root();
     let py = repo.join(".venv").join(if cfg!(windows) {
         "Scripts/python.exe"
@@ -65,7 +247,8 @@ fn backend_command(app: &tauri::AppHandle) -> Command {
         PathBuf::from(if cfg!(windows) { "python.exe" } else { "python3" })
     };
     let mut cmd = Command::new(program);
-    cmd.arg(repo.join("scripts").join("serve_advplayer.py"));
+    cmd.current_dir(&repo);
+    cmd.arg("-m").arg("backend.main");
     cmd
 }
 
@@ -90,22 +273,62 @@ fn portable_data_dir() -> Option<PathBuf> {
 
 /// The data dir the shell agrees on with the backend (kept in sync so logs land beside data).
 fn data_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("DOTABYSS_DATA_DIR") {
+        if !explicit.trim().is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
     if let Some(p) = portable_data_dir() {
         return p;
     }
-    let base = std::env::var("LOCALAPPDATA")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("HOME").ok())
-        .unwrap_or_else(|| ".".into());
-    PathBuf::from(base).join("DotAbyssPlayer").join("data")
+
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var("LOCALAPPDATA")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("HOME").ok().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| ".".into());
+        PathBuf::from(base).join("DotAbyssPlayer").join("data")
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ".".into());
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("DotAbyssPlayer")
+            .join("data")
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg).join("DotAbyssPlayer").join("data");
+            }
+        }
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ".".into());
+        PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("DotAbyssPlayer")
+            .join("data")
+    }
 }
 
 fn backend_log_path() -> PathBuf {
     data_dir().join("backend.log")
 }
 
-fn spawn_backend(app: &tauri::AppHandle, port: u16) -> std::io::Result<Child> {
+fn spawn_backend(app: &tauri::AppHandle, port: u16) -> std::io::Result<BackendProcess> {
     let data = data_dir();
     let _ = std::fs::create_dir_all(&data);
 
@@ -114,18 +337,32 @@ fn spawn_backend(app: &tauri::AppHandle, port: u16) -> std::io::Result<Child> {
     cmd.env("DOTABYSS_DATA_DIR", &data);
 
     // Point the backend at bundled tools if present (packaged / portable build).
-    let downloader_rel = if cfg!(windows) { "bin/DotAbyssClient.exe" } else { "bin/DotAbyssClient" };
+    let downloader_rel = if cfg!(windows) {
+        "bin/DotAbyssClient.exe"
+    } else {
+        "bin/DotAbyssClient"
+    };
     if let Some(dl) = resource_file(app, downloader_rel) {
+        ensure_executable(&dl);
+        cmd.env("DOTABYSS_CLIENT_EXE", &dl);
         cmd.env("DOTABYSS_DOWNLOADER", dl);
     }
-    if let Some(vg) = resource_file(app, "bin/vgmstream/vgmstream-cli.exe") {
+
+    let vgmstream_rel = if cfg!(windows) {
+        "bin/vgmstream/vgmstream-cli.exe"
+    } else {
+        "bin/vgmstream/vgmstream-cli"
+    };
+    if let Some(vg) = resource_file(app, vgmstream_rel) {
+        ensure_executable(&vg);
         cmd.env("DOTABYSS_VGMSTREAM", vg);
     }
 
-    // Redirect the child's stdout+stderr to a log file so import-time crashes / tracebacks
-    // are visible even though the shell spawns it without a console. Append (not truncate) so a
-    // later relaunch doesn't wipe the setup-phase errors that explain a broken install.
-    if let Ok(out) = std::fs::OpenOptions::new().create(true).append(true).open(backend_log_path()) {
+    if let Ok(out) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(backend_log_path())
+    {
         if let Ok(err) = out.try_clone() {
             cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
         }
@@ -136,10 +373,36 @@ fn spawn_backend(app: &tauri::AppHandle, port: u16) -> std::io::Result<Child> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    cmd.spawn()
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let child = cmd.spawn()?;
+    #[cfg(windows)]
+    let job = win_job::ProcessJob::bind(&child);
+    #[cfg(unix)]
+    let pgid = child.id() as libc::pid_t;
+
+    Ok(BackendProcess {
+        child,
+        #[cfg(windows)]
+        job,
+        #[cfg(unix)]
+        pgid,
+    })
 }
 
-/// Minimal HTTP GET /healthz over a raw socket (avoids pulling in an HTTP client crate).
+/// Minimal HTTP GET /healthz over a raw socket.
 fn healthz_ok(port: u16) -> bool {
     let addr = format!("127.0.0.1:{port}");
     let Ok(mut stream) = TcpStream::connect_timeout(
@@ -159,23 +422,21 @@ fn healthz_ok(port: u16) -> bool {
 }
 
 fn fail_message(window: &WebviewWindow, extra: &str) {
-    let log = backend_log_path().to_string_lossy().replace('\\', "\\\\");
-    let msg = format!(
-        "本地服务启动失败{extra}。日志：{log}",
-    );
-    let js = format!(
-        "document.getElementById('msg') && (document.getElementById('msg').textContent='{}');",
-        msg.replace('\'', "\\'")
-    );
-    let _ = window.eval(&js);
+    let log = backend_log_path().display().to_string();
+    let msg = format!("本地服务启动失败{extra}。日志：{log}");
+    if let Ok(quoted) = serde_json::to_string(&msg) {
+        let js = format!(
+            "document.getElementById('msg') && (document.getElementById('msg').textContent = {quoted});"
+        );
+        let _ = window.eval(&js);
+    }
 }
 
 fn backend_alive(app: &tauri::AppHandle) -> bool {
     if let Some(state) = app.try_state::<Backend>() {
         if let Ok(mut guard) = state.0.lock() {
-            if let Some(child) = guard.as_mut() {
-                // try_wait -> Ok(Some(_)) means it already exited.
-                return !matches!(child.try_wait(), Ok(Some(_)));
+            if let Some(proc) = guard.as_mut() {
+                return !matches!(proc.child.try_wait(), Ok(Some(_)));
             }
         }
     }
@@ -184,7 +445,6 @@ fn backend_alive(app: &tauri::AppHandle) -> bool {
 
 fn navigate_when_ready(app: tauri::AppHandle, window: WebviewWindow, port: u16) {
     std::thread::spawn(move || {
-        // Poll up to ~60s for the backend to come up, but fail fast if it exits early.
         for _ in 0..150 {
             if healthz_ok(port) {
                 if let Ok(url) = format!("http://127.0.0.1:{port}/").parse() {
@@ -193,53 +453,35 @@ fn navigate_when_ready(app: tauri::AppHandle, window: WebviewWindow, port: u16) 
                 return;
             }
             if !backend_alive(&app) {
-                fail_message(&window, "（后端进程已退出，多为缺依赖/资源）");
+                fail_message(&window, "（后端进程已退出，请检查依赖或日志）");
                 return;
             }
             std::thread::sleep(Duration::from_millis(400));
         }
-        fail_message(&window, "（超时）");
+        fail_message(&window, "（等待健康检查超时）");
     });
-}
-
-/// Enable Windows long-path support (needs elevation). Returns Ok when the elevated
-/// process was launched; the user still confirms the UAC prompt.
-#[tauri::command]
-fn enable_long_paths() -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let ps = "Start-Process reg -ArgumentList 'add HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem /v LongPathsEnabled /t REG_DWORD /d 1 /f' -Verb RunAs";
-        Command::new("powershell")
-            .args(["-NoProfile", "-Command", ps])
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(())
-    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(Backend(Mutex::new(None)))
-        .invoke_handler(tauri::generate_handler![enable_long_paths])
         .setup(|app| {
             let handle = app.handle().clone();
             let port = free_port();
 
             match spawn_backend(&handle, port) {
-                Ok(child) => {
-                    app.state::<Backend>().0.lock().unwrap().replace(child);
+                Ok(proc) => {
+                    app.state::<Backend>().0.lock().unwrap().replace(proc);
                 }
                 Err(e) => {
                     eprintln!("failed to spawn backend: {e}");
                 }
             }
 
-            build_tray(&handle)?;
+            if let Err(e) = build_tray(&handle) {
+                eprintln!("tray initialization skipped: {e}");
+            }
 
             if let Some(window) = app.get_webview_window("main") {
                 navigate_when_ready(handle.clone(), window, port);
@@ -251,8 +493,8 @@ pub fn run() {
         .run(|app_handle, event| {
             if let RunEvent::Exit = event {
                 if let Some(state) = app_handle.try_state::<Backend>() {
-                    if let Some(mut child) = state.0.lock().unwrap().take() {
-                        let _ = child.kill();
+                    if let Some(mut proc) = state.0.lock().unwrap().take() {
+                        proc.terminate();
                     }
                 }
             }
@@ -263,13 +505,12 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::TrayIconBuilder;
 
-    let show = MenuItem::with_id(app, "show", "显示窗口", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+    let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出程序", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &quit])?;
 
-    TrayIconBuilder::new()
-        .icon(app.default_window_icon().unwrap().clone())
-        .tooltip("ドットアビス 剧情播放器")
+    let mut builder = TrayIconBuilder::new()
+        .tooltip("ドットアビス 剧情图鉴播放器")
         .menu(&menu)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => {
@@ -280,7 +521,12 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             }
             "quit" => app.exit(0),
             _ => {}
-        })
-        .build(app)?;
+        });
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+
+    builder.build(app)?;
     Ok(())
 }
