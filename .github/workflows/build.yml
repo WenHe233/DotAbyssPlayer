@@ -93,7 +93,7 @@ jobs:
             rid: win-x64
             artifact: dist-win-x64
             extra_args: "--portable"
-          - os: macos-14
+          - os: macos-15
             rid: osx-arm64
             artifact: dist-macos-arm64
             extra_args: ""

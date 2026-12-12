@@ -69,7 +69,7 @@ bash build/build.sh --fetch-vgmstream --collect-dir dist-release
 ```
 
 ### GitHub Actions 工作流
-- **`.github/workflows/ci.yml`**：每次 `push` / `pull_request` 在 `windows-latest`、`macos-14`、`ubuntu-latest` 三端矩阵验证四栈（`dotnet build`、`pytest backend/tests`、`pnpm typecheck + test + build`、`cargo check`）。
+- **`.github/workflows/ci.yml`**：每次 `push` / `pull_request` 在 `windows-latest`、`macos-15`、`ubuntu-latest` 三端矩阵验证四栈（`dotnet build`、`pytest backend/tests`、`pnpm typecheck + test + build`、`cargo check`）。
 - **`.github/workflows/build.yml`**：推送 `master`、`v*` Tag 或手动触发时执行：
   1. `test`：Linux 快速四栈门禁校验；
   2. `build`：`win-x64`（NSIS + portable zip）、`osx-arm64`（DMG，含无头 `hdiutil` 兜底与 ad-hoc 签名）、`linux-x64`（AppImage + deb，开启 `APPIMAGE_EXTRACT_AND_RUN=1` 与 `NO_STRIP=true`）；
