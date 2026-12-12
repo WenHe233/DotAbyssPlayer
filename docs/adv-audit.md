@@ -1,5 +1,8 @@
 # AdvPlayer 对照审计报告：复刻实现 vs 原游戏 ADV 逻辑
 
+> [!NOTE]
+> **历史归档说明**：本文档为 v1 旧版单文件播放器（已移除的 `src/AdvPlayer`）的历史逆向对照审计归档，仅作命令与引擎机制参考；现行 v2 全栈三端架构（含 Three.js + Spine 4.1 像素舞台、Live2D Cubism 4、283 全集 ADV 虚拟机及新数据流）请参阅 [workflow.md](workflow.md) 与根目录 [README.md](../README.md)。
+
 > 对照基准：原游戏本体 `dotabyss_x_cl/`（《ドットアビスX》，Unity **6000.3.8f1** / IL2CPP，metadata v39）。
 > 反编译工具：**Cpp2IL 2022.1.0-pre-release.21**（Il2CppDumper 发行版不支持 v39）。
 > 复刻实现：`src/AdvPlayer/src/app.js`（单文件 ~5600 行）。

@@ -7,16 +7,22 @@ src/DotAbyssClient/bin/
 src/DotAbyssClient/obj/
 
 tools/bin/*
+tools/bin/vgmstream/
 !tools/bin/.gitkeep
 
 workspace/*
 !workspace/.gitkeep
 
-src/AdvPlayer/data/*
-!src/AdvPlayer/data/.gitkeep
+# 前端依赖与构建产物
+frontend/node_modules/
+frontend/dist/
 
-src/AdvPlayer/data_r18_all/*
-!src/AdvPlayer/data_r18_all/.gitkeep
+# 默认开发/本地运行时数据目录与发布产物
+data/
+dist/
+dist-release/
+release-assets/
+build/DotAbyssBackend/
 
 # LLM 凭据（含 api_key，切勿提交）；仅提交 config/llm.example.json 模板
 config/llm.json
@@ -24,17 +30,18 @@ config/llm.json
 # 原游戏本体（RE 源，含大体积二进制）与克隆的翻译仓库（运行时自动拉取）——切勿提交
 dotabyss_x_cl/
 dotabyss-translation/
+dotabyss-x-mod/
 
-# 桌面壳构建产物
+# 桌面壳构建产物与暂存资源
 desktop/src-tauri/target/
 desktop/src-tauri/gen/
 desktop/src-tauri/resources/backend/*
 desktop/src-tauri/resources/bin/*
-!desktop/src-tauri/resources/**/.gitkeep
+!desktop/src-tauri/resources/backend/.gitkeep
+!desktop/src-tauri/resources/bin/.gitkeep
 
 # 打包临时/产物
-build/_downloader/
-build/_portable/
+build/_*/
 build/*-portable.zip
 
 # 便携数据目录
