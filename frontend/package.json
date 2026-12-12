@@ -1,0 +1,37 @@
+{
+  "name": "dotabyss-player-frontend",
+  "private": true,
+  "version": "2.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 5173",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --port 4173",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@esotericsoftware/spine-threejs": "~4.1.24",
+    "lucide-preact": "^0.468.0",
+    "preact": "^10.25.4",
+    "three": "^0.170.0"
+  },
+  "devDependencies": {
+    "@preact/preset-vite": "^2.9.3",
+    "@tauri-apps/cli": "^2.2.0",
+    "@types/three": "^0.170.0",
+    "jsdom": "^25.0.1",
+    "typescript": "^5.7.2",
+    "vite": "^5.4.11",
+    "vitest": "^2.1.8"
+  },
+  "pnpm": {
+    "allowBuilds": {
+      "esbuild": true
+    },
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}

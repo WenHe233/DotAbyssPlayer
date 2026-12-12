@@ -1,0 +1,1018 @@
+/* ==========================================================================
+   DotAbyss ADV Theater Stage — 1:1 Original Unity (`Novel.unity`) Replica
+   Reference CanvasScaler: 1920 x 1080 (`--u = calc(100cqh / 1080)`)
+   WorldUICanvas at Z=0  : 1213.735 x 682.726 (`--wui = calc(100cqh / 682.726 * scale)`)
+   ========================================================================== */
+
+.player-theater {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: #040307;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  user-select: none;
+}
+
+/* Strictly locked 16:9 viewport matching StageCompositor & Three.js camera */
+.player-stage-frame {
+  position: relative;
+  width: min(100vw, calc(100vh * 16 / 9));
+  height: min(100vh, calc(100vw * 9 / 16));
+  aspect-ratio: 16 / 9;
+  background: #08070d;
+  overflow: hidden;
+  box-shadow: 0 0 60px rgba(0, 0, 0, 0.92);
+  container-type: size;
+  --u: calc(100cqh / 1080);
+}
+
+.player-canvas-mount {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+}
+
+.player-click-catcher {
+  position: absolute;
+  inset: 0;
+  z-index: 15;
+  cursor: pointer;
+}
+
+/* ==========================================================================
+   NovelTitle.prefab — Centered Crystal Title Banner (`sd=(..., 234)`, `fontSize=52`)
+   ========================================================================== */
+
+.hud-scene-title-banner {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 26;
+  width: 100%;
+  min-height: calc(220 * var(--u));
+  padding: calc(24 * var(--u)) calc(120 * var(--u));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  background: linear-gradient(
+    90deg,
+    rgba(10, 12, 26, 0) 0%,
+    rgba(16, 20, 44, 0.84) 22%,
+    rgba(24, 28, 62, 0.92) 50%,
+    rgba(16, 20, 44, 0.84) 78%,
+    rgba(10, 12, 26, 0) 100%
+  );
+  border-top: calc(2 * var(--u)) solid rgba(182, 206, 255, 0.55);
+  border-bottom: calc(2 * var(--u)) solid rgba(182, 206, 255, 0.55);
+  color: #ffffff;
+  font-size: calc(52 * var(--u));
+  font-weight: 760;
+  letter-spacing: 0.08em;
+  pointer-events: none;
+  text-shadow:
+    0 calc(2 * var(--u)) calc(12 * var(--u)) rgba(72, 108, 230, 0.85),
+    0 calc(2 * var(--u)) calc(6 * var(--u)) rgba(0, 0, 0, 0.95);
+}
+
+/* ==========================================================================
+   NormalCanvas -> Item (`ap=(0, +124.5)`, Frame `380x380`, Place `334x334`)
+   ========================================================================== */
+
+.hud-item-popup {
+  position: absolute;
+  left: 50%;
+  top: calc(50% - 124.5 * var(--u));
+  transform: translate(-50%, -50%);
+  z-index: 25;
+  width: calc(380 * var(--u));
+  height: calc(380 * var(--u));
+  padding: calc(23 * var(--u));
+  border-radius: calc(18 * var(--u));
+  background: radial-gradient(circle, rgba(28, 24, 48, 0.94) 0%, rgba(12, 10, 22, 0.96) 100%);
+  border: calc(2.5 * var(--u)) solid rgba(214, 178, 101, 0.78);
+  box-shadow:
+    0 calc(18 * var(--u)) calc(48 * var(--u)) rgba(0, 0, 0, 0.78),
+    inset 0 0 calc(20 * var(--u)) rgba(214, 178, 101, 0.22);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  transition: opacity 0.22s ease, filter 0.22s ease;
+}
+
+.hud-item-popup.unfocused {
+  filter: brightness(0.62);
+  opacity: 0.82;
+}
+
+.hud-item-popup img {
+  width: calc(334 * var(--u));
+  height: calc(334 * var(--u));
+  object-fit: contain;
+  display: block;
+}
+
+/* ==========================================================================
+   DotBalloonOverlay — 1:1 `DotNovelWorldUIBalloon.prefab` Replica
+   ========================================================================== */
+
+.dot-balloon-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 22;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.dot-balloon-anchor {
+  position: absolute;
+  width: max-content;
+  pointer-events: none;
+  will-change: left, top, transform;
+}
+
+/* `BackGround` RectTransform: `_padding = (30, 30, 30, 30)` WorldUI px */
+.dot-balloon-box {
+  position: relative;
+  box-sizing: border-box;
+  width: max-content;
+  padding: var(--wui-border, calc(30 * var(--wui)));
+  min-width: calc(116 * var(--wui));
+  min-height: calc(82 * var(--wui));
+  max-width: calc(520 * var(--wui));
+  color: var(--balloon-text-color, #18293f);
+  filter: drop-shadow(0 calc(4 * var(--wui)) calc(10 * var(--wui)) rgba(8, 6, 18, 0.36));
+}
+
+/* DPR-integer-snapped Bilinear 9-Slice Canvas (`m_Border = 30, 30, 30, 30`, `m_FilterMode = 1`) */
+.dot-balloon-bg-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 1;
+  display: block;
+  pointer-events: none;
+}
+
+/* `ViewType == SHAKE` (`±5` WorldUI px, 0.5s / 10 oscillations) */
+@keyframes dotBalloonShake {
+  0%, 100% {
+    transform: translate(0, 0);
+  }
+  20% {
+    transform: translate(calc(-4.5 * var(--wui)), calc(3.5 * var(--wui)));
+  }
+  40% {
+    transform: translate(calc(4.5 * var(--wui)), calc(-3.5 * var(--wui)));
+  }
+  60% {
+    transform: translate(calc(-3.5 * var(--wui)), calc(-3.5 * var(--wui)));
+  }
+  80% {
+    transform: translate(calc(3.5 * var(--wui)), calc(3.5 * var(--wui)));
+  }
+}
+
+.dot-balloon-box.view-SHAKE {
+  animation: dotBalloonShake 0.12s infinite linear;
+}
+
+/* Authentic `32x40` WorldUI px `Tail` sprite (`ap = (0 | ±67, -5 | +88)`, `DotNovelUI` `m_FilterMode = 1` Bilinear) */
+.dot-balloon-tail-img {
+  position: absolute;
+  z-index: 2;
+  width: calc(32 * var(--wui));
+  height: calc(40 * var(--wui));
+  object-fit: fill;
+  image-rendering: auto;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* TOP: `BackGround` above character head; tail center `(0, -5)` below bottom edge pointing DOWN */
+.dot-balloon-tail-img.tail-TOP {
+  left: 50%;
+  bottom: calc(-25 * var(--wui));
+  transform: translateX(-50%);
+}
+
+/* LEFTTOP: `BackGround` upper-left of character (`piv=(1,0)`); tail center 36wui from right edge */
+.dot-balloon-tail-img.tail-LEFTTOP {
+  right: calc(20 * var(--wui));
+  bottom: calc(-25 * var(--wui));
+  transform: scale(1, 1);
+}
+
+/* RIGHTTOP: `BackGround` upper-right of character (`piv=(0,0)`); tail center 36wui from left edge, `scaleX=-1` */
+.dot-balloon-tail-img.tail-RIGHTTOP {
+  left: calc(20 * var(--wui));
+  bottom: calc(-25 * var(--wui));
+  transform: scale(-1, 1);
+}
+
+/* BOTTOM: `BackGround` below character feet (`piv=(0.5,1)`); tail center `(0, +5)` above top edge, `scaleY=-1` */
+.dot-balloon-tail-img.tail-BOTTOM {
+  left: 50%;
+  top: calc(-25 * var(--wui));
+  transform: translateX(-50%) scale(1, -1);
+}
+
+/* LEFTBOTTOM: `BackGround` lower-left (`piv=(1,1)`); tail center 36wui from right edge, `scaleY=-1` */
+.dot-balloon-tail-img.tail-LEFTBOTTOM {
+  right: calc(20 * var(--wui));
+  top: calc(-25 * var(--wui));
+  transform: scale(1, -1);
+}
+
+/* RIGHTBOTTOM: `BackGround` lower-right (`piv=(0,1)`); tail center 36wui from left edge, `scale=(-1,-1)` */
+.dot-balloon-tail-img.tail-RIGHTBOTTOM {
+  left: calc(20 * var(--wui));
+  top: calc(-25 * var(--wui));
+  transform: scale(-1, -1);
+}
+
+/* `CharaWords` inner rect (`m_margin.z = 8.0` right margin for Marker) */
+.dot-balloon-words {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  padding-right: calc(8 * var(--wui));
+}
+
+/* External floating `142x142` diamond portrait (`Thum`: `anc=(0,0.5), piv=(1,0.5), ap=(-14,0)`) */
+.dot-balloon-thum {
+  position: absolute;
+  left: calc(-14 * var(--wui));
+  top: 50%;
+  transform: translate(-100%, -50%);
+  width: calc(142 * var(--wui));
+  height: calc(142 * var(--wui));
+  z-index: 4;
+  pointer-events: none;
+}
+
+.dot-balloon-thum img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  image-rendering: auto;
+  display: block;
+}
+
+/* `Shout` corner spike decorations (`anc=(0,0)-(1,1)` on `CharaWords`) */
+.dot-balloon-shout-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.dot-balloon-shout-deco {
+  position: absolute;
+  display: block;
+  image-rendering: auto;
+  pointer-events: none;
+}
+
+/* `ShoutDeco1_*` (`sd=(50, 56), anc=(1,1), piv=(0,0), ap=(-5, +6)`) */
+.dot-balloon-shout-deco.deco-top-right {
+  left: calc(100% - 5 * var(--wui));
+  bottom: calc(100% + 6 * var(--wui));
+  width: calc(50 * var(--wui));
+  height: calc(56 * var(--wui));
+}
+
+/* `ShoutDeco2_*` (`sd=(62, 38), anc=(0,0), piv=(0,0), ap=(-52, -46)`) */
+.dot-balloon-shout-deco.deco-bottom-left {
+  left: calc(-52 * var(--wui));
+  bottom: calc(-46 * var(--wui));
+  width: calc(62 * var(--wui));
+  height: calc(38 * var(--wui));
+}
+
+.dot-balloon-text-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: calc(3 * var(--wui));
+  min-width: 0;
+}
+
+/* Pre-locked `(textW, textH)` CSS Grid stack so typewriter never shifts balloon width/height */
+.dot-balloon-primary-grid {
+  display: grid;
+  align-items: center;
+}
+
+.dot-balloon-sizer,
+.dot-balloon-live {
+  grid-area: 1 / 1;
+  font-weight: 760;
+  line-height: 1.38;
+  letter-spacing: 0.01em;
+  word-break: break-word;
+  color: var(--balloon-text-color, #18293f);
+}
+
+.dot-balloon-sizer {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* Exact `DotMessageFontSize` in WorldUI px: `Small=15, Mid=19, Big=23` */
+.dot-balloon-box.font-SMALL .dot-balloon-sizer,
+.dot-balloon-box.font-SMALL .dot-balloon-live {
+  font-size: calc(15 * var(--wui));
+}
+
+.dot-balloon-box.font-MID .dot-balloon-sizer,
+.dot-balloon-box.font-MID .dot-balloon-live {
+  font-size: calc(19 * var(--wui));
+}
+
+.dot-balloon-box.font-BIG .dot-balloon-sizer,
+.dot-balloon-box.font-BIG .dot-balloon-live {
+  font-size: calc(23 * var(--wui));
+  font-weight: 840;
+}
+
+.dot-balloon-box.is-light ruby rt {
+  color: #3a3258;
+  font-size: 0.54em;
+}
+
+.dot-balloon-box.is-dark ruby rt {
+  color: #e4dcff;
+  font-size: 0.54em;
+}
+
+.dot-balloon-sub {
+  font-size: calc(12.5 * var(--wui));
+  line-height: 1.32;
+  opacity: 0.72;
+  color: var(--balloon-text-color, #18293f);
+}
+
+/* Key-wait `Marker` (`sd=(14, 30), anc=(1,0), piv=(1,0), ap=(+12.75, 0)`, `+3wui` 0.33s Yoyo) */
+@keyframes dotMarkerYoyo {
+  0%, 100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(calc(-3 * var(--wui)));
+  }
+}
+
+.dot-balloon-marker {
+  position: absolute;
+  right: calc(-12.75 * var(--wui));
+  bottom: 0;
+  width: calc(14 * var(--wui));
+  height: calc(30 * var(--wui));
+  background-color: var(--balloon-marker-tint, #2e2c3a);
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-size: contain;
+  mask-size: contain;
+  animation: dotMarkerYoyo 0.66s ease-in-out infinite;
+  pointer-events: none;
+}
+
+/* ==========================================================================
+   DialogBox — 1:1 `Novel.unity -> UICanvas -> NovelUI -> MessageArea` Replica
+   - Normal : Full-width bottom dark gradient bar, `TextName (40u)`, `1539x3u` purple line
+              `rgba(106, 86, 227, 0.702)`, `_startPos = -694` (`left = 266u`), font `30/36/40/48u`
+   - ADULT  : Full-width translucent ice-blue bar `rgba(198, 219, 248, 0.502)`,
+              `TextName (30u, left = 318.5u)`, `_r18StartPos = -624` (`left = 336u`),
+              white `36u` text with deep navy stroke `rgba(3, 5, 12, 0.87)`
+   ========================================================================== */
+
+.hud-dialogue-wrap {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 30;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+/* `Normal` mode full-width bottom gradient window (`MessageArea sd=(0, 280.5)`, top ~319.5u) */
+.hud-dialogue-frame {
+  position: relative;
+  width: 100%;
+  min-height: calc(280.5 * var(--u));
+  padding: calc(16 * var(--u)) calc(250 * var(--u)) calc(54 * var(--u)) calc(266 * var(--u));
+  background: linear-gradient(
+    180deg,
+    rgba(2, 2, 8, 0) 0%,
+    rgba(5, 5, 14, 0.68) 16%,
+    rgba(4, 4, 12, 0.88) 48%,
+    rgba(2, 2, 8, 0.96) 100%
+  );
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+}
+
+/* `ADULT` (`R18`) mode: full-width `Common_Gradation_MessageR18` (`rgba(198, 219, 248, 0.502)`),
+   smoothly fading to `alpha = 0` at the top with zero hard seam across 1920px */
+.hud-dialogue-frame.mode-ADULT {
+  width: 100%;
+  min-height: calc(272 * var(--u));
+  padding: calc(50 * var(--u)) calc(280 * var(--u)) calc(50 * var(--u)) calc(336 * var(--u));
+  border: none;
+  box-shadow: none;
+  background: linear-gradient(
+    180deg,
+    rgba(198, 219, 248, 0) 0%,
+    rgba(198, 219, 248, 0.05) 12%,
+    rgba(198, 219, 248, 0.18) 26%,
+    rgba(198, 219, 248, 0.34) 44%,
+    rgba(198, 219, 248, 0.46) 64%,
+    rgba(198, 219, 248, 0.502) 82%,
+    rgba(198, 219, 248, 0.502) 100%
+  );
+}
+
+/* `SetWindowAlpha` (RVA 0x4F1A850): `HALF` reduces ONLY window box background alpha
+   (Normal: 1.0 -> 0.70, R18: 0.502 -> 0.251); speaker & dialogue text remain 100% opaque! */
+.hud-dialogue-wrap.alpha-HALF .hud-dialogue-frame {
+  background: linear-gradient(
+    180deg,
+    rgba(2, 2, 8, 0) 0%,
+    rgba(5, 5, 14, 0.476) 16%,
+    rgba(4, 4, 12, 0.616) 48%,
+    rgba(2, 2, 8, 0.672) 100%
+  );
+}
+
+.hud-dialogue-wrap.alpha-HALF .hud-dialogue-frame.mode-ADULT {
+  background: linear-gradient(
+    180deg,
+    rgba(198, 219, 248, 0) 0%,
+    rgba(198, 219, 248, 0.025) 12%,
+    rgba(198, 219, 248, 0.09) 26%,
+    rgba(198, 219, 248, 0.17) 44%,
+    rgba(198, 219, 248, 0.23) 64%,
+    rgba(198, 219, 248, 0.251) 82%,
+    rgba(198, 219, 248, 0.251) 100%
+  );
+}
+
+.hud-dialogue-wrap.alpha-HALF .hud-message-divider {
+  opacity: 0.7;
+}
+
+.hud-dialogue-wrap.alpha-ZERO .hud-dialogue-frame {
+  background: transparent !important;
+}
+
+.hud-dialogue-wrap.alpha-ZERO .hud-message-divider {
+  opacity: 0;
+}
+
+/* `TextOnly -> Center` (`messagetextcenter`) */
+.hud-dialogue-wrap.narration-center {
+  top: 50%;
+  bottom: auto;
+  transform: translateY(-50%);
+}
+
+.hud-dialogue-wrap.narration-center .hud-dialogue-frame {
+  min-height: calc(240 * var(--u));
+  padding: calc(36 * var(--u)) calc(240 * var(--u));
+  background: linear-gradient(
+    180deg,
+    rgba(0, 0, 0, 0) 0%,
+    rgba(4, 4, 10, 0.56) 25%,
+    rgba(4, 4, 10, 0.56) 75%,
+    rgba(0, 0, 0, 0) 100%
+  );
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+
+/* `TextOnly -> Bottom` (`messagetextunder`) */
+.hud-dialogue-wrap.narration-under .hud-dialogue-frame {
+  min-height: calc(250 * var(--u));
+  padding: calc(44 * var(--u)) calc(246 * var(--u)) calc(48 * var(--u));
+}
+
+.hud-speaker-header {
+  position: relative;
+  margin-bottom: calc(14 * var(--u));
+}
+
+/* `Normal -> TextName` (`ap=(0, 240), sd=(1419, 69), fontSize=40`) */
+.hud-speaker-name {
+  margin-left: calc(-15.5 * var(--u));
+  min-height: calc(52 * var(--u));
+  display: flex;
+  align-items: baseline;
+  gap: calc(12 * var(--u));
+  color: #ffffff;
+  font-size: calc(40 * var(--u));
+  font-weight: 760;
+  line-height: 1.25;
+  letter-spacing: 0.02em;
+  text-shadow:
+    0 calc(2 * var(--u)) calc(6 * var(--u)) rgba(0, 0, 0, 0.95),
+    0 0 calc(3 * var(--u)) rgba(0, 0, 0, 0.9);
+}
+
+.hud-speaker-name.is-empty {
+  min-height: calc(36 * var(--u));
+}
+
+.hud-speaker-ja {
+  font-size: 0.68em;
+  font-weight: 550;
+  opacity: 0.76;
+}
+
+/* `R18 -> TextName` (`ap=(68, 173), fontSize=30`) */
+.hud-dialogue-frame.mode-ADULT .hud-speaker-header {
+  margin-bottom: calc(8 * var(--u));
+}
+
+.hud-dialogue-frame.mode-ADULT .hud-speaker-name {
+  margin-left: calc(-17.5 * var(--u));
+  min-height: calc(40 * var(--u));
+  font-size: calc(30 * var(--u));
+  text-shadow:
+    calc(-1.5 * var(--u)) calc(-1.5 * var(--u)) 0 rgba(3, 5, 12, 0.88),
+    calc(1.5 * var(--u)) calc(-1.5 * var(--u)) 0 rgba(3, 5, 12, 0.88),
+    calc(-1.5 * var(--u)) calc(1.5 * var(--u)) 0 rgba(3, 5, 12, 0.88),
+    calc(1.5 * var(--u)) calc(1.5 * var(--u)) 0 rgba(3, 5, 12, 0.88),
+    0 calc(2 * var(--u)) calc(6 * var(--u)) rgba(3, 5, 12, 0.87);
+}
+
+/* `Normal -> Line` (`sd=(1539, 3), rgba(106, 86, 227, 0.702)`) */
+.hud-message-divider {
+  width: calc(1539 * var(--u));
+  height: calc(3 * var(--u));
+  margin-left: calc(-75.5 * var(--u));
+  margin-top: calc(5 * var(--u));
+  background: linear-gradient(
+    90deg,
+    rgba(106, 86, 227, 0.12) 0%,
+    rgba(106, 86, 227, 0.78) 8%,
+    rgba(106, 86, 227, 0.78) 92%,
+    rgba(106, 86, 227, 0.12) 100%
+  );
+  border-radius: 999px;
+}
+
+.hud-dialogue-body {
+  display: flex;
+  flex-direction: column;
+  gap: calc(6 * var(--u));
+  padding-top: calc(4 * var(--u));
+}
+
+.hud-dialogue-primary-grid {
+  display: grid;
+}
+
+.hud-dialogue-sizer,
+.hud-dialogue-primary {
+  grid-area: 1 / 1;
+  color: #ffffff;
+  font-weight: 620;
+  line-height: 1.56;
+  letter-spacing: 0.015em;
+  word-break: break-word;
+  text-shadow:
+    0 calc(2 * var(--u)) calc(5 * var(--u)) rgba(0, 0, 0, 0.95),
+    0 0 calc(2.5 * var(--u)) rgba(0, 0, 0, 0.92);
+}
+
+.hud-dialogue-sizer {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* `R18` white dialogue with crisp deep navy outline `rgba(3, 5, 12, 0.87)` */
+.hud-dialogue-frame.mode-ADULT .hud-dialogue-sizer,
+.hud-dialogue-frame.mode-ADULT .hud-dialogue-primary {
+  font-weight: 680;
+  text-shadow:
+    calc(-1.6 * var(--u)) calc(-1.6 * var(--u)) 0 rgba(3, 5, 12, 0.87),
+    calc(1.6 * var(--u)) calc(-1.6 * var(--u)) 0 rgba(3, 5, 12, 0.87),
+    calc(-1.6 * var(--u)) calc(1.6 * var(--u)) 0 rgba(3, 5, 12, 0.87),
+    calc(1.6 * var(--u)) calc(1.6 * var(--u)) 0 rgba(3, 5, 12, 0.87),
+    0 calc(2 * var(--u)) calc(6 * var(--u)) rgba(3, 5, 12, 0.87);
+}
+
+/* Exact `MessageArea` font sizes (`Small=30, R18Mid=36, Mid=40, Big=48`) */
+.hud-dialogue-body.font-SMALL .hud-dialogue-sizer,
+.hud-dialogue-body.font-SMALL .hud-dialogue-primary {
+  font-size: calc(30 * var(--u));
+}
+
+.hud-dialogue-body.font-R18MID .hud-dialogue-sizer,
+.hud-dialogue-body.font-R18MID .hud-dialogue-primary {
+  font-size: calc(36 * var(--u));
+}
+
+.hud-dialogue-body.font-MID .hud-dialogue-sizer,
+.hud-dialogue-body.font-MID .hud-dialogue-primary {
+  font-size: calc(40 * var(--u));
+}
+
+.hud-dialogue-body.font-BIG .hud-dialogue-sizer,
+.hud-dialogue-body.font-BIG .hud-dialogue-primary {
+  font-size: calc(48 * var(--u));
+  font-weight: 760;
+}
+
+/* `Ruby ap=(0, +54), fontSize=16` */
+.hud-dialogue-body ruby rt {
+  font-size: calc(16 * var(--u));
+  color: #e8e2ff;
+  line-height: 1.1;
+}
+
+.hud-dialogue-frame.mode-ADULT .hud-dialogue-body ruby rt {
+  color: #ffffff;
+}
+
+.hud-dialogue-secondary {
+  color: rgba(224, 220, 240, 0.78);
+  font-size: calc(23 * var(--u));
+  line-height: 1.42;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.92);
+}
+
+.hud-dialogue-frame.mode-ADULT .hud-dialogue-secondary {
+  color: #f4f8ff;
+  text-shadow:
+    calc(-1.2 * var(--u)) calc(-1.2 * var(--u)) 0 rgba(3, 5, 12, 0.85),
+    calc(1.2 * var(--u)) calc(-1.2 * var(--u)) 0 rgba(3, 5, 12, 0.85),
+    calc(-1.2 * var(--u)) calc(1.2 * var(--u)) 0 rgba(3, 5, 12, 0.85),
+    calc(1.2 * var(--u)) calc(1.2 * var(--u)) 0 rgba(3, 5, 12, 0.85);
+}
+
+/* `Icon_NovelMarker` (`ap=(747, 20), sd=(48, 48)` -> right ~189u, bottom ~42u above bottombar) */
+.hud-next-indicator {
+  position: absolute;
+  right: calc(189 * var(--u));
+  bottom: calc(44 * var(--u));
+  width: calc(38 * var(--u));
+  height: calc(38 * var(--u));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+  filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.9));
+  animation: hudBounce 0.8s ease-in-out infinite;
+}
+
+@keyframes hudBounce {
+  0%, 100% {
+    transform: translateY(0);
+    opacity: 0.82;
+  }
+  50% {
+    transform: translateY(calc(5 * var(--u)));
+    opacity: 1;
+  }
+}
+
+/* ==========================================================================
+   SelectOverlay — 1:1 `NovelChoice.prefab` (`1000x120` buttons, `spacing=30`, `#31395A`)
+   ========================================================================== */
+
+.hud-select-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 36;
+  background: rgba(6, 5, 12, 0.36);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(24 * var(--u));
+}
+
+.hud-choice-box {
+  width: calc(1000 * var(--u));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(30 * var(--u));
+}
+
+.hud-choice-btn {
+  width: 100%;
+  min-height: calc(120 * var(--u));
+  padding: calc(16 * var(--u)) calc(44 * var(--u));
+  border-radius: calc(16 * var(--u));
+  border: calc(2.5 * var(--u)) solid rgba(154, 170, 214, 0.88);
+  background: linear-gradient(
+    180deg,
+    rgba(252, 253, 255, 0.97) 0%,
+    rgba(235, 240, 250, 0.96) 100%
+  );
+  color: #31395a;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  box-shadow:
+    0 calc(10 * var(--u)) calc(28 * var(--u)) rgba(6, 8, 22, 0.58),
+    inset 0 calc(2 * var(--u)) 0 rgba(255, 255, 255, 0.95);
+  transition: transform 0.14s ease, box-shadow 0.14s ease, border-color 0.14s ease;
+}
+
+.hud-choice-btn:hover {
+  border-color: #6a56e3;
+  transform: translateY(calc(-2 * var(--u))) scale(1.015);
+  background: linear-gradient(180deg, #ffffff 0%, #eef2ff 100%);
+  box-shadow:
+    0 calc(14 * var(--u)) calc(34 * var(--u)) rgba(20, 18, 52, 0.68),
+    0 0 0 calc(3 * var(--u)) rgba(106, 86, 227, 0.28);
+}
+
+.hud-choice-primary {
+  font-size: calc(36 * var(--u));
+  font-weight: 760;
+  line-height: 1.3;
+  color: #31395a;
+}
+
+.hud-choice-sub {
+  margin-top: calc(4 * var(--u));
+  font-size: calc(22 * var(--u));
+  font-weight: 560;
+  color: rgba(49, 57, 90, 0.72);
+}
+
+/* ==========================================================================
+   PlayerControls — Top & Bottom Theater HUD Bars
+   ========================================================================== */
+
+.hud-topbar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 16px;
+  background: linear-gradient(
+    180deg,
+    rgba(7, 5, 12, 0.78) 0%,
+    rgba(7, 5, 12, 0.28) 72%,
+    transparent 100%
+  );
+  pointer-events: auto;
+}
+
+.hud-top-left,
+.hud-top-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hud-ep-title {
+  font-size: 13px;
+  font-weight: 720;
+  color: var(--abyss-text);
+  text-shadow: 0 1px 4px #000;
+  max-width: 36cqw;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-part-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(12, 10, 20, 0.85);
+  border: 1px solid var(--abyss-border);
+}
+
+.hud-part-pill {
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--abyss-text-secondary);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.hud-part-pill.active {
+  background: var(--abyss-gold);
+  color: #140e04;
+}
+
+.hud-bottombar {
+  position: absolute;
+  left: 2.2%;
+  right: 2.2%;
+  bottom: calc(6 * var(--u));
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: auto;
+  opacity: 0.76;
+  transition: opacity 0.16s ease;
+}
+
+.hud-bottombar:hover {
+  opacity: 1;
+}
+
+.hud-ctrl-group {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.hud-ctrl-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(13, 10, 22, 0.78);
+  color: var(--abyss-text-secondary);
+  font-size: 11.5px;
+  font-weight: 650;
+  backdrop-filter: blur(6px);
+  transition: all 0.14s ease;
+}
+
+.hud-ctrl-btn:hover:not(:disabled) {
+  border-color: var(--abyss-gold);
+  color: var(--abyss-text);
+  background: rgba(28, 22, 44, 0.92);
+}
+
+.hud-ctrl-btn.active {
+  border-color: var(--abyss-gold-bright);
+  background: rgba(214, 178, 101, 0.25);
+  color: var(--abyss-gold-bright);
+}
+
+.hud-ctrl-btn.skip-active {
+  border-color: var(--abyss-crimson-bright);
+  background: rgba(207, 53, 86, 0.3);
+  color: #ffb3c1;
+}
+
+/* Quick Audio & Display Popover inside Theater */
+.hud-quick-popover {
+  position: absolute;
+  right: 18px;
+  top: 48px;
+  z-index: 50;
+  width: 310px;
+  padding: 14px 16px;
+  border-radius: var(--abyss-radius-md);
+  background: rgba(19, 15, 30, 0.96);
+  border: 1px solid var(--abyss-border);
+  box-shadow: var(--abyss-shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 12.5px;
+}
+
+.hud-slider-row {
+  display: grid;
+  grid-template-columns: 58px 1fr 40px;
+  align-items: center;
+  gap: 8px;
+}
+
+.hud-slider-row input[type="range"] {
+  accent-color: var(--abyss-gold);
+  width: 100%;
+}
+
+.hud-hidden-restore-hint {
+  position: absolute;
+  right: 14px;
+  bottom: 12px;
+  z-index: 45;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: rgba(10, 8, 16, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  color: rgba(255, 255, 255, 0.68);
+  font-size: 11.5px;
+  opacity: 0.35;
+  transition: opacity 0.2s ease;
+}
+
+.hud-hidden-restore-hint:hover {
+  opacity: 1;
+}
+
+/* Backlog History Modal */
+.backlog-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.backlog-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 15px;
+  border-radius: var(--abyss-radius-md);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--abyss-border-subtle);
+}
+
+.backlog-speaker {
+  font-size: 13px;
+  font-weight: 750;
+  color: var(--abyss-gold-bright);
+  margin-bottom: 4px;
+}
+
+.backlog-text {
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--abyss-text);
+}
+
+.backlog-sub {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--abyss-text-muted);
+}
+
+/* P0 On-Demand Prepare Curtain */
+.prepare-curtain {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  background: radial-gradient(
+    circle at 50% 42%,
+    rgba(28, 21, 46, 0.94) 0%,
+    rgba(8, 6, 14, 0.97) 100%
+  );
+  backdrop-filter: blur(10px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  padding: 24px;
+}
+
+.prepare-card {
+  width: min(500px, 90vw);
+  padding: 28px 32px;
+  border-radius: var(--abyss-radius-lg);
+  background: rgba(22, 18, 35, 0.92);
+  border: 1px solid rgba(214, 178, 101, 0.42);
+  box-shadow: var(--abyss-shadow-lg);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.prepare-bar {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09);
+  overflow: hidden;
+}
+
+.prepare-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--abyss-gold), var(--abyss-gold-bright));
+  transition: width 0.25s ease;
+}
