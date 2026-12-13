@@ -454,11 +454,15 @@ class BundleAccessor:
         include_deps: bool = True,
         max_workers: int | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        progress_cb: Callable[[int, int, int, int], None] | None = None,
+        on_ready: Callable[[int], None] | None = None,
     ) -> dict[str, int]:
         """
         Concurrently pre-download missing bundles (and transitive `rec.deps` via BFS when `include_deps=True`)
         directly to L2 CAS disk with zero RAM footprint.
-        Skips L1/L2 cached bundles, tolerates individual download failures, and respects `cancel_check`.
+        Skips L1/L2 cached bundles, tolerates individual download failures, respects `cancel_check`,
+        invokes `on_ready(bid)` as each bundle becomes locally available (for producer-consumer overlap),
+        and reports `(completed, total, bytes_downloaded, cached_hits)` via `progress_cb`.
         """
         seen: set[int] = set()
         expanded: list[int] = []
@@ -493,47 +497,75 @@ class BundleAccessor:
             "downloaded": 0,
             "failed": 0,
             "cancelled": 0,
+            "bytes_downloaded": 0,
         }
         if not expanded:
             return stats
+
+        def _notify_progress() -> None:
+            if progress_cb is not None:
+                done_cnt = stats["cached"] + stats["downloaded"] + stats["failed"]
+                try:
+                    progress_cb(done_cnt, stats["total"], stats["bytes_downloaded"], stats["cached"])
+                except Exception:
+                    pass
+
+        def _notify_ready(bid: int) -> None:
+            if on_ready is not None:
+                try:
+                    on_ready(bid)
+                except Exception:
+                    pass
 
         pending: list[BundleRecord] = []
         for bid in expanded:
             rec = self.bundles[bid]
             if self.provider.is_cached_locally(rec) is not None:
                 stats["cached"] += 1
+                _notify_ready(bid)
             else:
                 pending.append(rec)
+
+        if stats["cached"] > 0:
+            _notify_progress()
 
         if not pending:
             return stats
 
         if cancel_check is not None and cancel_check():
             stats["cancelled"] = len(pending)
+            _notify_progress()
             return stats
 
         raw_workers = max_workers if max_workers is not None else self.download_concurrency
         workers = max(1, min(64, int(raw_workers), len(pending)))
 
-        def _fetch_one(rec: BundleRecord) -> str:
+        def _fetch_one(rec: BundleRecord) -> tuple[int, str, int]:
             if cancel_check is not None and cancel_check():
-                return "cancelled"
+                return (rec.id, "cancelled", 0)
             try:
-                return "downloaded" if self.provider.ensure_cached(rec) else "failed"
+                ok, nbytes = self.provider.ensure_cached_with_bytes(rec)
+                return (rec.id, "downloaded" if ok else "failed", nbytes)
             except Exception:
-                return "failed"
+                return (rec.id, "failed", 0)
 
         if workers == 1:
             for idx, rec in enumerate(pending):
                 if cancel_check is not None and cancel_check():
                     stats["cancelled"] += len(pending) - idx
+                    _notify_progress()
                     break
-                outcome = _fetch_one(rec)
+                bid, outcome, nbytes = _fetch_one(rec)
                 stats[outcome] += 1
+                if nbytes > 0:
+                    stats["bytes_downloaded"] += nbytes
+                if outcome == "downloaded":
+                    _notify_ready(bid)
+                _notify_progress()
             return stats
 
         next_idx = 0
-        in_flight: set[Future[str]] = set()
+        in_flight: set[Future[tuple[int, str, int]]] = set()
         cancelled_early = False
 
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="da-prefetch") as pool:
@@ -552,10 +584,15 @@ class BundleAccessor:
                 )
                 for fut in done:
                     try:
-                        outcome = fut.result()
+                        bid, outcome, nbytes = fut.result()
                     except Exception:
-                        outcome = "failed"
+                        bid, outcome, nbytes = -1, "failed", 0
                     stats[outcome] += 1
+                    if nbytes > 0:
+                        stats["bytes_downloaded"] += nbytes
+                    if outcome == "downloaded" and bid >= 0:
+                        _notify_ready(bid)
+                    _notify_progress()
 
                 if not cancelled_early and cancel_check is not None and cancel_check():
                     cancelled_early = True
@@ -569,6 +606,7 @@ class BundleAccessor:
 
         if cancelled_early and next_idx < len(pending):
             stats["cancelled"] += len(pending) - next_idx
+            _notify_progress()
         return stats
 
     def _index_bundle_cabs_locked(self, bundle_id: int, raw: bytes) -> None:

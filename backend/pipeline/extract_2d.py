@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
+import queue
 import re
+import threading
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
@@ -152,11 +156,12 @@ def extract_ui_pack(
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     yield_cb: Callable[[], None] | None = None,
+    telemetry_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """
     Batch-extract UI hub cover banners, chapter cards, character M/L portraits, R18 Story_S thumbnails,
     union emblems, and element icons into `shared_dir/ui/{chapters,side_bg,banners,event_logos,chara_m,chara_l,story_s,emblems,elements}/`.
-    Deduplicates by `bundle_id` so multi-sprite bundles are loaded only once.
+    Uses a Producer-Consumer pipeline overlapping concurrent L2 CAS prefetch with parallel UnityPy decoding & PNG encoding.
     """
     marker = shared_dir / "ui" / "pack_manifest.json"
     pack_schema_current = False
@@ -182,110 +187,213 @@ def extract_ui_pack(
         if bid is not None:
             by_bundle[bid].append((pk, out_path))
 
-    # Concurrently prefetch all missing UI bundles (and transitive deps) to L2 CAS before decoding
-    if by_bundle:
-        accessor.prefetch_bundles(by_bundle.keys(), include_deps=True, cancel_check=cancel_check)
-
     total_bundles = len(by_bundle)
     extracted = 0
     cancelled = False
     errors: list[dict[str, str]] = []
 
-    for idx, (bid, items) in enumerate(by_bundle.items(), start=1):
-        if cancel_check is not None and cancel_check():
-            cancelled = True
-            break
-        if yield_cb is not None:
-            yield_cb()
-            if cancel_check is not None and cancel_check():
-                cancelled = True
-                break
-        sample_name = items[0][1].name
-        if progress_cb is not None:
-            progress_cb(idx, total_bundles, sample_name)
-        try:
-            raw = accessor.get_bundle_bytes_by_id(bid)
-            env = UnityPy.load(raw)
-            # Build lookup of all Texture2D and Sprite readers by lowercased name
-            named_objs: dict[str, tuple[str, Any]] = {}
-            for obj in env.objects:
-                if obj.type.name in ("Texture2D", "Sprite"):
-                    try:
-                        if obj.type.name == "Texture2D":
-                            d = obj.read()
-                            nm = str(getattr(d, "m_Name", None) or getattr(d, "name", "") or "").lower()
-                            if nm:
-                                named_objs[nm] = ("Texture2D", d)
+    if total_bundles > 0 and cancel_check is not None and cancel_check():
+        cancelled = True
+    elif total_bundles > 0:
+        ready_q: queue.Queue[int | None] = queue.Queue()
+        state_lock = threading.Lock()
+        enqueued_bids: set[int] = set()
+        dl_completed = 0
+        dl_total = total_bundles
+        dl_bytes = 0
+        dl_cached = 0
+        decode_done = 0
+        decode_workers = min(4, max(2, os.cpu_count() or 2), total_bundles)
+
+        def _emit_telemetry(phase: str, sample: str = "") -> None:
+            if telemetry_cb is None:
+                return
+            with state_lock:
+                snap = {
+                    "phase": phase,
+                    "download_completed": dl_completed,
+                    "download_total": dl_total,
+                    "bytes_downloaded": dl_bytes,
+                    "cached_hits": dl_cached,
+                    "decode_completed": decode_done,
+                    "decode_total": total_bundles,
+                    "extracted": extracted,
+                    "sample": sample,
+                }
+            try:
+                telemetry_cb(snap)
+            except Exception:
+                pass
+
+        def _on_dl_progress(comp: int, tot: int, nbytes: int, cached_hits: int) -> None:
+            nonlocal dl_completed, dl_total, dl_bytes, dl_cached
+            with state_lock:
+                dl_completed = comp
+                dl_total = max(total_bundles, tot)
+                dl_bytes = nbytes
+                dl_cached = cached_hits
+            _emit_telemetry("downloading" if comp < tot else "extracting")
+
+        def _on_bid_ready(bid: int) -> None:
+            with state_lock:
+                if bid in by_bundle and bid not in enqueued_bids:
+                    enqueued_bids.add(bid)
+                    ready_q.put(bid)
+
+        def _producer() -> None:
+            nonlocal cancelled
+            try:
+                accessor.prefetch_bundles(
+                    list(by_bundle.keys()),
+                    include_deps=True,
+                    cancel_check=cancel_check,
+                    progress_cb=_on_dl_progress,
+                    on_ready=_on_bid_ready,
+                )
+            finally:
+                is_canc = bool(cancel_check is not None and cancel_check())
+                if is_canc:
+                    with state_lock:
+                        cancelled = True
+                else:
+                    # Enqueue any bundles whose download failed so consumers report errors & advance counts cleanly
+                    with state_lock:
+                        remaining = [b for b in by_bundle.keys() if b not in enqueued_bids]
+                        for b in remaining:
+                            enqueued_bids.add(b)
+                            ready_q.put(b)
+                for _ in range(decode_workers):
+                    ready_q.put(None)
+
+        def _decode_one_bundle(bid: int, items: list[tuple[str, Path]]) -> tuple[int, dict[str, str] | None]:
+            sample_name = items[0][1].name
+            local_extracted = 0
+            try:
+                raw = accessor.get_bundle_bytes_by_id(bid)
+                env = UnityPy.load(raw)
+                named_objs: dict[str, tuple[str, Any]] = {}
+                for obj in env.objects:
+                    if obj.type.name in ("Texture2D", "Sprite"):
+                        try:
+                            if obj.type.name == "Texture2D":
+                                d = obj.read()
+                                nm = str(getattr(d, "m_Name", None) or getattr(d, "name", "") or "").lower()
+                                if nm:
+                                    named_objs[nm] = ("Texture2D", d)
+                            else:
+                                nm = str(obj.read_typetree().get("m_Name") or "").lower()
+                                if nm and nm not in named_objs:
+                                    named_objs[nm] = ("Sprite", obj)
+                        except Exception:
+                            continue
+
+                for pk, out_path in items:
+                    stem_low = out_path.stem.lower()
+                    hit_pair = named_objs.get(stem_low)
+                    if hit_pair is not None:
+                        kind_h, obj_h = hit_pair
+                        if kind_h == "Sprite":
+                            scope_sp = LazyUnityScope(accessor, primary_key=pk, primary_bundle_id=bid)
+                            sp_resolved = scope_sp.resolve_pptr({"m_FileID": 0, "m_PathID": obj_h.path_id}, obj_h) or obj_h
+                            img, _ = restore_untrimmed_sprite(sp_resolved, scope=scope_sp)
                         else:
-                            nm = str(obj.read_typetree().get("m_Name") or "").lower()
-                            if nm and nm not in named_objs:
-                                named_objs[nm] = ("Sprite", obj)
+                            img = obj_h.image
+                        if img is not None:
+                            _save_image(img, out_path, fmt="PNG")
+                            local_extracted += 1
+                            continue
+                    # Fallback for prefabs like SideBg_1022001.prefab (may hold external Texture2D/Sprite PPtr!)
+                    if pk.lower().endswith(".prefab"):
+                        scope = LazyUnityScope(accessor, primary_key=pk, primary_bundle_id=bid)
+                        best_img = None
+                        best_area = 0
+                        for p_obj in scope.primary_objects:
+                            if p_obj.type.name in ("Texture2D", "Sprite"):
+                                try:
+                                    im = (
+                                        restore_untrimmed_sprite(p_obj, scope=scope)[0]
+                                        if p_obj.type.name == "Sprite"
+                                        else p_obj.read().image
+                                    )
+                                    if im and im.width * im.height > best_area:
+                                        best_img, best_area = im, im.width * im.height
+                                except Exception:
+                                    pass
+                            elif p_obj.type.name == "MonoBehaviour":
+                                try:
+                                    tt = p_obj.read_typetree()
+                                except Exception:
+                                    continue
+                                for field_k in ("m_Sprite", "m_Texture"):
+                                    if field_k in tt:
+                                        ref = scope.resolve_pptr(tt[field_k], p_obj)
+                                        if ref is not None and ref.type.name in ("Sprite", "Texture2D"):
+                                            im = (
+                                                restore_untrimmed_sprite(ref, scope=scope)[0]
+                                                if ref.type.name == "Sprite"
+                                                else ref.read().image
+                                            )
+                                            if im and im.width * im.height > best_area:
+                                                best_img, best_area = im, im.width * im.height
+                        if best_img is not None:
+                            _save_image(best_img, out_path, fmt="PNG")
+                            local_extracted += 1
+                            continue
+                    fallback = _export_texture_or_sprite_from_env(env, out_path.stem)
+                    if fallback is not None:
+                        _save_image(fallback[0], out_path, fmt="PNG")
+                        local_extracted += 1
+                return (local_extracted, None)
+            except Exception as exc:
+                return (local_extracted, {"bundle_id": str(bid), "item": sample_name, "error": repr(exc)})
+
+        def _consumer() -> None:
+            nonlocal extracted, decode_done, cancelled
+            while True:
+                bid = ready_q.get()
+                if bid is None:
+                    break
+                if cancel_check is not None and cancel_check():
+                    with state_lock:
+                        cancelled = True
+                    continue
+                if yield_cb is not None:
+                    yield_cb()
+                    if cancel_check is not None and cancel_check():
+                        with state_lock:
+                            cancelled = True
+                        continue
+                items = by_bundle[bid]
+                sample_name = items[0][1].name
+                loc_ext, err_obj = _decode_one_bundle(bid, items)
+                with state_lock:
+                    extracted += loc_ext
+                    if err_obj is not None:
+                        errors.append(err_obj)
+                    decode_done += 1
+                    cur_done = decode_done
+                if progress_cb is not None:
+                    try:
+                        progress_cb(cur_done, total_bundles, sample_name)
                     except Exception:
-                        continue
+                        pass
+                _emit_telemetry("extracting", sample_name)
 
-            for pk, out_path in items:
-                stem_low = out_path.stem.lower()
-                hit_pair = named_objs.get(stem_low)
-                if hit_pair is not None:
-                    kind_h, obj_h = hit_pair
-                    if kind_h == "Sprite":
-                        scope_sp = LazyUnityScope(accessor, primary_key=pk, primary_bundle_id=bid)
-                        sp_resolved = scope_sp.resolve_pptr({"m_FileID": 0, "m_PathID": obj_h.path_id}, obj_h) or obj_h
-                        img, _ = restore_untrimmed_sprite(sp_resolved, scope=scope_sp)
-                    else:
-                        img = obj_h.image
-                    if img is not None:
-                        _save_image(img, out_path, fmt="PNG")
-                        extracted += 1
-                        continue
-                # Fallback for prefabs like SideBg_1022001.prefab (may hold external Texture2D/Sprite PPtr!)
-                if pk.lower().endswith(".prefab"):
-                    scope = LazyUnityScope(accessor, primary_key=pk, primary_bundle_id=bid)
-                    best_img = None
-                    best_area = 0
-                    for p_obj in scope.primary_objects:
-                        if p_obj.type.name in ("Texture2D", "Sprite"):
-                            try:
-                                im = (
-                                    restore_untrimmed_sprite(p_obj, scope=scope)[0]
-                                    if p_obj.type.name == "Sprite"
-                                    else p_obj.read().image
-                                )
-                                if im and im.width * im.height > best_area:
-                                    best_img, best_area = im, im.width * im.height
-                            except Exception:
-                                pass
-                        elif p_obj.type.name == "MonoBehaviour":
-                            try:
-                                tt = p_obj.read_typetree()
-                            except Exception:
-                                continue
-                            for field_k in ("m_Sprite", "m_Texture"):
-                                if field_k in tt:
-                                    ref = scope.resolve_pptr(tt[field_k], p_obj)
-                                    if ref is not None and ref.type.name in ("Sprite", "Texture2D"):
-                                        im = (
-                                            restore_untrimmed_sprite(ref, scope=scope)[0]
-                                            if ref.type.name == "Sprite"
-                                            else ref.read().image
-                                        )
-                                        if im and im.width * im.height > best_area:
-                                            best_img, best_area = im, im.width * im.height
-                    if best_img is not None:
-                        _save_image(best_img, out_path, fmt="PNG")
-                        extracted += 1
-                        continue
-                fallback = _export_texture_or_sprite_from_env(env, out_path.stem)
-                if fallback is not None:
-                    _save_image(fallback[0], out_path, fmt="PNG")
-                    extracted += 1
-        except Exception as exc:
-            errors.append({"bundle_id": str(bid), "item": sample_name, "error": repr(exc)})
+        prod_thread = threading.Thread(target=_producer, name="ui-pack-producer", daemon=True)
+        prod_thread.start()
+        try:
+            with ThreadPoolExecutor(max_workers=decode_workers, thread_name_prefix="ui-pack-decode") as dec_pool:
+                futs = [dec_pool.submit(_consumer) for _ in range(decode_workers)]
+                for f in futs:
+                    f.result()
+        finally:
+            prod_thread.join(timeout=10.0)
 
-    try:
-        extract_linework_ui(accessor, shared_dir, force=force)
-    except Exception:
-        pass
+    if not cancelled:
+        try:
+            extract_linework_ui(accessor, shared_dir, force=force)
+        except Exception:
+            pass
 
     summary = {
         "schemaVersion": UI_PACK_SCHEMA_VERSION,

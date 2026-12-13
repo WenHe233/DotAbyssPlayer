@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import struct
+import threading
 import zlib
 from pathlib import Path
 from typing import Any
@@ -204,9 +206,20 @@ def safe_slug(value: str, fallback: str = "item") -> str:
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp")
-    tmp.write_bytes(data)
-    tmp.replace(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        try:
+            os.replace(tmp, path)
+        except OSError:
+            if path.is_file() and path.stat().st_size > 0:
+                return
+            raise
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -216,12 +229,23 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
 
 def _save_image(image: Any, dest: Path, fmt: str = "WEBP", lossless: bool = False, quality: int = 92) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f"{dest.name}.tmp")
-    if fmt.upper() == "WEBP":
-        image.save(tmp, format="WEBP", lossless=lossless, quality=quality, method=4)
-    else:
-        image.save(tmp, format="PNG")
-    tmp.replace(dest)
+    tmp = dest.with_name(f"{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        if fmt.upper() == "WEBP":
+            image.save(tmp, format="WEBP", lossless=lossless, quality=quality, method=4)
+        else:
+            image.save(tmp, format="PNG")
+        try:
+            os.replace(tmp, dest)
+        except OSError:
+            if dest.is_file() and dest.stat().st_size > 0:
+                return
+            raise
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _pptr_tuple(pptr: Any) -> tuple[int, int]:

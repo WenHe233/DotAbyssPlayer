@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -107,6 +108,134 @@ def run_dotabyss_sync_meta(cfg: ConfigManager, force_online: bool = False) -> di
         "returncode": proc.returncode,
         "stdout": proc.stdout[-2000:] if proc.stdout else "",
         "stderr": proc.stderr[-2000:] if proc.stderr else "",
+    }
+
+
+def run_dotabyss_check_meta(cfg: ConfigManager) -> dict[str, Any]:
+    """
+    Invoke lightweight `DotAbyssClient check-meta` (GetMaintenanceAsync only, ~1s, no bundle/catalog download)
+    and return parsed JSON `{profile, assetVersionKey, assetVersion, masterVersion, isMaintenance, checkedAt}`.
+    """
+    cli = cfg.find_dotabyss_client()
+    if cli is None:
+        raise FileNotFoundError("DotAbyssClient not found; cannot check remote game resource versions.")
+    exe, prefix_args = cli
+    cmd = [
+        exe,
+        *prefix_args,
+        "check-meta",
+        "--profile",
+        cfg.settings.profile,
+    ]
+    run_kwargs: dict[str, Any] = {
+        "cwd": str(cfg.app_root),
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 30,
+    }
+    if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+
+    proc = subprocess.run(cmd, **run_kwargs)
+    stdout = proc.stdout or ""
+    stderr = proc.stderr or ""
+    if proc.returncode != 0:
+        detail = (stderr or stdout).strip()[-600:]
+        raise RuntimeError(f"DotAbyssClient check-meta failed (exit {proc.returncode}): {detail}")
+
+    parsed: dict[str, Any] | None = None
+    for line in reversed(stdout.splitlines()):
+        sline = line.strip()
+        if sline.startswith("{") and sline.endswith("}"):
+            try:
+                cand = json.loads(sline)
+                if isinstance(cand, dict):
+                    parsed = cand
+                    break
+            except Exception:
+                continue
+
+    if parsed is None:
+        raise RuntimeError(f"DotAbyssClient check-meta produced no valid JSON output: {stdout.strip()[-300:]}")
+
+    return {
+        "profile": str(parsed.get("profile") or cfg.settings.profile),
+        "assetVersionKey": str(parsed.get("assetVersionKey") or ""),
+        "assetVersion": str(parsed.get("assetVersion") or "") or None,
+        "masterVersion": str(parsed.get("masterVersion") or "") or None,
+        "isMaintenance": bool(parsed.get("isMaintenance", False)),
+        "checkedAt": str(parsed.get("checkedAt") or datetime.now(timezone.utc).isoformat()),
+    }
+
+
+def read_local_meta_versions(cfg: ConfigManager, store: SQLiteStore | None = None) -> dict[str, str | None]:
+    """Read local `assetVersion`, `masterVersion`, and `lastSyncedAt` from meta files & SQLite `meta_kv`."""
+    asset_ver: str | None = None
+    master_ver: str | None = None
+    last_synced: str | None = None
+
+    maint_path = cfg.meta_dir / "maintenance.json"
+    if maint_path.is_file():
+        try:
+            mdoc = json.loads(maint_path.read_text(encoding="utf-8"))
+            if isinstance(mdoc, dict):
+                av = mdoc.get("assetVersion") or mdoc.get("asset_version")
+                if av is not None and str(av).strip():
+                    asset_ver = str(av).strip()
+                mv = mdoc.get("masterVersion") or mdoc.get("master_version") or mdoc.get("resource")
+                if not mv and isinstance(mdoc.get("raw"), dict):
+                    mv = mdoc["raw"].get("resource") or mdoc["raw"].get("master_version")
+                if not mv and isinstance(mdoc.get("maintenance"), dict):
+                    mv = mdoc["maintenance"].get("resource")
+                if mv is not None and str(mv).strip():
+                    master_ver = str(mv).strip()
+        except Exception:
+            pass
+
+    if not asset_ver:
+        cat_path = cfg.meta_dir / "catalog_index.json"
+        if cat_path.is_file():
+            try:
+                # Avoid reading entire 11MB catalog_index.json: check head bytes first
+                head_txt = cat_path.read_bytes()[:4096].decode("utf-8", errors="ignore")
+                import re as _re
+                m_av = _re.search(r'"assetVersion"\s*:\s*"([^"]+)"', head_txt)
+                if m_av:
+                    asset_ver = m_av.group(1).strip()
+            except Exception:
+                pass
+
+    if store is not None:
+        try:
+            if not asset_ver:
+                s_av = store.get_meta("asset_version")
+                if s_av and s_av.strip():
+                    asset_ver = s_av.strip()
+            if not master_ver:
+                s_mv = store.get_meta("master_version")
+                if s_mv and s_mv.strip():
+                    master_ver = s_mv.strip()
+            s_ls = store.get_meta("last_synced_at")
+            if s_ls and s_ls.strip():
+                last_synced = s_ls.strip()
+        except Exception:
+            pass
+
+    if not last_synced:
+        for p in (cfg.meta_dir / "masterdata.msgpack", maint_path, cfg.meta_dir / "catalog_index.json"):
+            if p.is_file():
+                try:
+                    last_synced = datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc).isoformat()
+                    break
+                except OSError:
+                    pass
+
+    return {
+        "localAssetVersion": asset_ver,
+        "localMasterVersion": master_ver,
+        "lastSyncedAt": last_synced,
     }
 
 
@@ -1051,11 +1180,16 @@ def build_library_database(
                 fts_rows,
             )
 
-        asset_ver = str(accessor.meta.get("assetVersion") or "")
+        local_meta = read_local_meta_versions(cfg)
+        asset_ver = str(accessor.meta.get("assetVersion") or local_meta.get("localAssetVersion") or "")
+        master_ver = str(local_meta.get("localMasterVersion") or "")
+        synced_now_iso = datetime.now(timezone.utc).isoformat()
         for k, v in (
             ("total_scripts", str(len(claimed_scripts))),
             ("catalog_txt_scripts", str(len(catalog_txt_stems))),
             ("asset_version", asset_ver),
+            ("master_version", master_ver),
+            ("last_synced_at", synced_now_iso),
             ("profile", str(accessor.meta.get("profile") or cfg.settings.profile)),
         ):
             conn.execute(
@@ -1074,4 +1208,6 @@ def build_library_database(
         "collections": len(collections_out),
         "lore_entries": len(lore_out),
         "fts_dialogue_lines": len(fts_rows),
+        "asset_version": asset_ver or None,
+        "master_version": master_ver or None,
     }

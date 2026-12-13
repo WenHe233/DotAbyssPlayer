@@ -152,26 +152,37 @@ class MultiSourceProvider:
                 self._inflight_locks[cas_key] = key_lock
             return key_lock
 
-    def ensure_cached(self, rec: BundleRecord) -> bool:
+    def ensure_cached_with_bytes(self, rec: BundleRecord) -> tuple[bool, int]:
         """
         Ensure `rec` is present on local disk (L1 client cache or L2 CAS) WITHOUT reading it into RAM.
-        Returns True if already cached locally or downloaded successfully; False on failure / offline.
+        Returns `(ok, bytes_downloaded)`:
+          - L1/L2 hit: `(True, 0)`
+          - L3 network download: `(True, downloaded_byte_count)`
+          - Offline / failure: `(False, 0)`
         """
         if self.is_cached_locally(rec) is not None:
-            return True
+            return (True, 0)
         if not self.allow_network or not rec.url:
-            return False
+            return (False, 0)
 
         cas_path = self.l2_cas_path(rec)
         key_lock = self._get_key_lock(rec.cas_key())
         with key_lock:
             if self.is_cached_locally(rec) is not None:
-                return True
+                return (True, 0)
             try:
-                self._download_to_cas_file(rec, cas_path)
-                return True
+                _, nbytes = self._download_to_cas_file_with_bytes(rec, cas_path)
+                return (True, nbytes)
             except Exception:
-                return False
+                return (False, 0)
+
+    def ensure_cached(self, rec: BundleRecord) -> bool:
+        """
+        Ensure `rec` is present on local disk (L1 client cache or L2 CAS) WITHOUT reading it into RAM.
+        Returns True if already cached locally or downloaded successfully; False on failure / offline.
+        """
+        ok, _ = self.ensure_cached_with_bytes(rec)
+        return ok
 
     def get_bytes(self, rec: BundleRecord) -> bytes:
         # 1. Fast path: L1 client cache (zero-copy direct read)
@@ -211,7 +222,7 @@ class MultiSourceProvider:
         except OSError:
             return False
 
-    def _download_to_cas_file(self, rec: BundleRecord, cas_path: Path) -> Path:
+    def _download_to_cas_file_with_bytes(self, rec: BundleRecord, cas_path: Path) -> tuple[Path, int]:
         cas_path.parent.mkdir(parents=True, exist_ok=True)
         # Process + thread unique `.part` file prevents cross-process Windows WinError 32 collisions
         part_path = cas_path.with_name(f"{cas_path.name}.{os.getpid()}.{threading.get_ident()}.part")
@@ -221,13 +232,14 @@ class MultiSourceProvider:
         try:
             for attempt in range(self.retries + 1):
                 if self._is_valid_cas_file(rec, cas_path):
-                    return cas_path
+                    return (cas_path, 0)
                 try:
                     existing = part_path.stat().st_size if part_path.is_file() else 0
                     headers = {}
                     if existing > 0:
                         headers["Range"] = f"bytes={existing}-"
 
+                    stream_bytes = 0
                     with client.stream("GET", rec.url, headers=headers) as resp:
                         if existing > 0 and resp.status_code == 200:
                             existing = 0
@@ -236,6 +248,7 @@ class MultiSourceProvider:
                         with part_path.open(mode) as fh:
                             for chunk in resp.iter_bytes(chunk_size=131072):
                                 fh.write(chunk)
+                                stream_bytes += len(chunk)
 
                     final_sz = part_path.stat().st_size
                     if rec.size > 0 and final_sz != rec.size:
@@ -243,14 +256,14 @@ class MultiSourceProvider:
                         raise IOError(f"Downloaded size mismatch for {rec.url}: expected {rec.size}, got {final_sz}")
 
                     if self._is_valid_cas_file(rec, cas_path):
-                        return cas_path
+                        return (cas_path, stream_bytes or final_sz)
                     try:
                         os.replace(part_path, cas_path)
                     except OSError:
                         if self._is_valid_cas_file(rec, cas_path):
-                            return cas_path
+                            return (cas_path, stream_bytes or final_sz)
                         raise
-                    return cas_path
+                    return (cas_path, final_sz)
                 except Exception as exc:
                     last_err = exc
                     if attempt < self.retries:
@@ -264,6 +277,10 @@ class MultiSourceProvider:
                 part_path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+    def _download_to_cas_file(self, rec: BundleRecord, cas_path: Path) -> Path:
+        path, _ = self._download_to_cas_file_with_bytes(rec, cas_path)
+        return path
 
     def _download_to_cas(self, rec: BundleRecord, cas_path: Path) -> bytes:
         return self._download_to_cas_file(rec, cas_path).read_bytes()

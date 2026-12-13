@@ -11,6 +11,7 @@ import re
 import sys
 import threading
 import traceback
+import weakref
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -28,6 +29,7 @@ from backend.api.routes_jobs import router as jobs_router
 from backend.api.routes_library import router as library_router
 from backend.api.routes_play import router as play_router
 from backend.api.routes_settings import router as settings_router
+from backend.api.routes_updater import router as updater_router
 from backend.config import ConfigManager, get_config
 from backend.pipeline.extract_2d import collect_ui_pack_targets
 from backend.pipeline.extract_dot3d import LazyUnityScope, _pptr_tuple, _save_image, restore_untrimmed_sprite
@@ -44,7 +46,18 @@ mimetypes.add_type("text/plain", ".atlas")
 logger = logging.getLogger("dotabyss.main")
 
 _UI_LAZY_LOCK = threading.Lock()
-_UI_TARGET_MAP_CACHE: dict[int, dict[str, str]] = {}
+_UI_TARGET_MAP_CACHE: weakref.WeakKeyDictionary[Any, dict[str, str]] = weakref.WeakKeyDictionary()
+_UI_FILE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_ui_file_lock(dest_file: Path) -> threading.Lock:
+    key = str(dest_file.resolve()).lower()
+    with _UI_LAZY_LOCK:
+        lk = _UI_FILE_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _UI_FILE_LOCKS[key] = lk
+        return lk
 
 
 def _try_lazy_extract_single_ui_icon(ctx: BackendContext, rel_path: str, dest_file: Path) -> bool:
@@ -63,22 +76,22 @@ def _try_lazy_extract_single_ui_icon(ctx: BackendContext, rel_path: str, dest_fi
     except Exception:
         return False
 
-    acc_id = id(acc)
     with _UI_LAZY_LOCK:
-        target_map = _UI_TARGET_MAP_CACHE.get(acc_id)
+        target_map = _UI_TARGET_MAP_CACHE.get(acc)
         if target_map is None:
             pairs = collect_ui_pack_targets(acc, ctx.cfg.shared_dir)
             target_map = {
                 out_p.relative_to(ctx.cfg.data_dir).as_posix().lower(): pk
                 for pk, out_p in pairs
             }
-            _UI_TARGET_MAP_CACHE[acc_id] = target_map
+            _UI_TARGET_MAP_CACHE[acc] = target_map
 
     pk = target_map.get(norm.lower())
     if pk is None:
         return False
 
-    with _UI_LAZY_LOCK:
+    file_lock = _get_ui_file_lock(dest_file)
+    with file_lock:
         if dest_file.is_file() and dest_file.stat().st_size > 0:
             return True
         try:
@@ -262,6 +275,7 @@ def create_app(
     app.include_router(events_router)
     app.include_router(i18n_router)
     app.include_router(settings_router)
+    app.include_router(updater_router)
 
     @app.api_route("/data/{rel_path:path}", methods=["GET", "HEAD"])
     def serve_data_asset(rel_path: str, request: Request):
