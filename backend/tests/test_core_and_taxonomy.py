@@ -160,6 +160,49 @@ def test_996_episodes_1537_scripts_taxonomy_and_i18n(temp_data_dir: Path) -> Non
     assert len(no_ntr_eps) < r18_total
     assert all(not e["is_ntr"] for e in no_ntr_eps)
 
+    # Verify element_id == 6 (17 無属性 characters) uses 无属性/無屬性/無属性 and Artifact icon (never 全属性)
+    none_el_chars = store.query_characters(element_id=6)
+    assert len(none_el_chars) == 17
+    for ch in none_el_chars:
+        assert ch["element_id"] == 6
+        assert ch["element_name_ja"] == "無属性"
+        assert ch["element_name_zh_hant"] == "無屬性"
+        assert ch["element_name_zh_hans"] == "无属性"
+        assert ch["element_icon_url"] == "/data/shared/ui/elements/Common_Element_M_Artifact.png"
+    assert store.query_characters(element_id=0) == []
+
+
+def test_element_id_6_none_mapping_and_legacy_sqlite_migration(tmp_path: Path) -> None:
+    """Offline CI-safe check for ELEMENT_NAMES[6] and idempotent in-place repair of legacy 全属性 rows."""
+    from backend.db.i18n_mapper import ELEMENT_NAMES
+
+    assert ELEMENT_NAMES[6] == ("無属性", "無屬性", "无属性", "Artifact")
+    assert ELEMENT_NAMES[0] == ("無属性", "無屬性", "无属性", "Artifact")
+
+    db_path = tmp_path / "legacy_library.db"
+    store1 = SQLiteStore(db_path)
+    with store1.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO characters (
+                id, orig_chara_id, asset_id, name_ja, element_id,
+                element_name_ja, element_name_zh_hant, element_name_zh_hans, element_icon_url
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (999, 999, "99901000G", "テスト無属性", 6, "全属性", "全屬性", "全属性", "/data/shared/ui/elements/Common_Element_M_All.png"),
+        )
+        conn.commit()
+
+    # Re-opening SQLiteStore runs idempotent in-place migration
+    store2 = SQLiteStore(db_path)
+    chars = store2.query_characters(element_id=6)
+    assert len(chars) == 1
+    assert chars[0]["element_name_ja"] == "無属性"
+    assert chars[0]["element_name_zh_hant"] == "無屬性"
+    assert chars[0]["element_name_zh_hans"] == "无属性"
+    assert chars[0]["element_name_zh"] == "无属性"
+    assert chars[0]["element_icon_url"] == "/data/shared/ui/elements/Common_Element_M_Artifact.png"
+
 
 def test_fastapi_routes_range_ui_and_prepare_playback(app_client: TestClient, temp_data_dir: Path) -> None:
     """Verify REST endpoints, FTS5 search, lazy UI icon extraction, HTTP 206 Range, and P0 prepare with CRI audio."""

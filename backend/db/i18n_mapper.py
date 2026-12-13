@@ -70,7 +70,7 @@ ELEMENT_NAMES: dict[int, tuple[str, str, str, str]] = {
     3: ("土属性", "土屬性", "土属性", "Earth"),
     4: ("光属性", "光屬性", "光属性", "Light"),
     5: ("闇属性", "闇屬性", "暗属性", "Dark"),
-    6: ("全属性", "全屬性", "全属性", "All"),
+    6: ("無属性", "無屬性", "无属性", "Artifact"),
 }
 
 UNLOCK_LABELS: dict[int, tuple[str, str, str, str]] = {

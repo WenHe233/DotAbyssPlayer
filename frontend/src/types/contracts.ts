@@ -207,6 +207,8 @@ export interface CharacterSummary {
   element_id?: number | null;
   element_name_ja?: string | null;
   element_name_zh?: string | null;
+  element_name_zh_hant?: string | null;
+  element_name_zh_hans?: string | null;
   element_icon_url?: string | null;
   rarity?: number | null;
   party_position?: number | null;

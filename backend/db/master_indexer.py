@@ -412,8 +412,7 @@ def build_library_database(
         emblem_url = f"/data/shared/ui/emblems/Icon_Emblem_{u_asset}_M.png"
 
         el_ja, el_hant, el_hans, el_en = ELEMENT_NAMES.get(elem_id, ("無属性", "無屬性", "无属性", "Artifact"))
-        el_icon_key = "Artifact" if el_en == "All" else el_en
-        elem_url = f"/data/shared/ui/elements/Common_Element_M_{el_icon_key}.png"
+        elem_url = f"/data/shared/ui/elements/Common_Element_M_{el_en}.png"
 
         w_ja, w_zh = jobs_by_id.get(weapon_id, ("", None))
         g_aid = char_default_g.get(cid) or char_default_x.get(cid) or ""

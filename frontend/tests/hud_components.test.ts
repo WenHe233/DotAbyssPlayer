@@ -1212,4 +1212,109 @@ describe('Round 6 Upgrades: CharactersView LE Filter, Dual-Phase Telemetry, Auto
       render(null, host);
     }
   });
+
+  it('CharactersView element filter uses 土 (id=3) and 无/無 (id=6) instead of 地/神器 (id=0)', async () => {
+    const host = document.createElement('div');
+    const noneChara: CharacterSummary = {
+      id: 1066,
+      asset_id: '106601000G',
+      name_ja: '無属性キャラ',
+      name_zh_hans: '无属性角色',
+      name_zh_hant: '無屬性角色',
+      element_id: 6,
+      element_name_ja: '無属性',
+      element_name_zh: '无属性',
+      element_name_zh_hant: '無屬性',
+      element_name_zh_hans: '无属性',
+      rarity: 3,
+      episode_count_normal: 1,
+      episode_count_r18: 0,
+      episode_count_skin: 0,
+      episode_count_home: 0,
+      translated_count: 1,
+    };
+
+    const listSpy = vi.spyOn(apiClient, 'listCharacters').mockImplementation(async (q) => {
+      const items =
+        q?.element_id === undefined || q.element_id === null || q.element_id === 6 ? [noneChara] : [];
+      return { items, total: items.length };
+    });
+
+    try {
+      render(
+        h(CharactersView, {
+          language: 'zh-Hans',
+          sfwMode: false,
+          hideNtr: false,
+          onPlayEpisode: () => {},
+          onToggleFavorite: () => {},
+          onQueueCharacterDownload: () => {},
+          refreshTick: 0,
+        }),
+        host
+      );
+      await new Promise((r) => setTimeout(r, 30));
+
+      const labelsHans = Array.from(host.querySelectorAll('button.hub-chip')).map((b) =>
+        (b.textContent || '').trim()
+      );
+      expect(labelsHans).toContain('土');
+      expect(labelsHans).toContain('无');
+      expect(labelsHans).not.toContain('地');
+      expect(labelsHans).not.toContain('神器');
+
+      // Clicking "无" MUST query element_id === 6 (never 0)
+      const noneBtn = Array.from(host.querySelectorAll('button.hub-chip')).find(
+        (b) => (b.textContent || '').trim() === '无'
+      ) as HTMLButtonElement | undefined;
+      expect(noneBtn).toBeDefined();
+      const callsBeforeNone = listSpy.mock.calls.length;
+      noneBtn!.click();
+      await new Promise((r) => setTimeout(r, 50));
+      expect(listSpy.mock.calls.length).toBeGreaterThan(callsBeforeNone);
+      expect(listSpy).toHaveBeenCalledWith(expect.objectContaining({ element_id: 6 }));
+
+      // zh-Hant shows 無, ja shows 闇 and 無
+      render(
+        h(CharactersView, {
+          language: 'zh-Hant',
+          sfwMode: false,
+          hideNtr: false,
+          onPlayEpisode: () => {},
+          onToggleFavorite: () => {},
+          onQueueCharacterDownload: () => {},
+          refreshTick: 0,
+        }),
+        host
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      const labelsHant = Array.from(host.querySelectorAll('button.hub-chip')).map((b) =>
+        (b.textContent || '').trim()
+      );
+      expect(labelsHant).toContain('無');
+      expect(labelsHant).not.toContain('神器');
+
+      render(
+        h(CharactersView, {
+          language: 'ja',
+          sfwMode: false,
+          hideNtr: false,
+          onPlayEpisode: () => {},
+          onToggleFavorite: () => {},
+          onQueueCharacterDownload: () => {},
+          refreshTick: 0,
+        }),
+        host
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      const labelsJa = Array.from(host.querySelectorAll('button.hub-chip')).map((b) =>
+        (b.textContent || '').trim()
+      );
+      expect(labelsJa).toContain('闇');
+      expect(labelsJa).toContain('無');
+    } finally {
+      listSpy.mockRestore();
+      render(null, host);
+    }
+  });
 });

@@ -92,6 +92,24 @@ class SQLiteStore:
         self._write_lock = threading.RLock()
         with self.connect() as conn:
             init_db_schema(conn)
+            # Idempotent in-place repair for legacy library.db where element_id=6 (無属性) was stored as 全属性
+            conn.execute(
+                """
+                UPDATE characters
+                SET element_name_ja = '無属性',
+                    element_name_zh_hant = '無屬性',
+                    element_name_zh_hans = '无属性',
+                    element_icon_url = '/data/shared/ui/elements/Common_Element_M_Artifact.png'
+                WHERE element_id = 6
+                  AND (
+                    element_name_ja = '全属性'
+                    OR element_name_zh_hans = '全属性'
+                    OR element_name_zh_hant = '全屬性'
+                    OR element_icon_url LIKE '%Common_Element_M_All.png'
+                  )
+                """
+            )
+            conn.commit()
 
     def connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
@@ -334,6 +352,8 @@ class SQLiteStore:
             "element_id": d.get("element_id"),
             "element_name_ja": d.get("element_name_ja"),
             "element_name_zh": d.get("element_name_zh_hans") or d.get("element_name_zh_hant"),
+            "element_name_zh_hant": d.get("element_name_zh_hant"),
+            "element_name_zh_hans": d.get("element_name_zh_hans"),
             "element_icon_url": d.get("element_icon_url"),
             "rarity": d.get("rarity"),
             "party_position": d.get("party_position"),

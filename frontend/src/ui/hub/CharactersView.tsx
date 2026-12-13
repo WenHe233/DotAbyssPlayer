@@ -25,12 +25,12 @@ const UNIONS = [
 ];
 
 const ELEMENTS = [
-  { id: 1, label: '火', color: '#f87171' },
-  { id: 2, label: '水', color: '#60a5fa' },
-  { id: 3, label: '地', color: '#fbbf24' },
-  { id: 4, label: '光', color: '#fde68a' },
-  { id: 5, label: '暗', color: '#c084fc' },
-  { id: 0, label: '神器', color: '#6ee7b7' },
+  { id: 1, label: '火', labelHant: '火', labelJa: '火', color: '#f87171' },
+  { id: 2, label: '水', labelHant: '水', labelJa: '水', color: '#60a5fa' },
+  { id: 3, label: '土', labelHant: '土', labelJa: '土', color: '#fbbf24' },
+  { id: 4, label: '光', labelHant: '光', labelJa: '光', color: '#fde68a' },
+  { id: 5, label: '暗', labelHant: '暗', labelJa: '闇', color: '#c084fc' },
+  { id: 6, label: '无', labelHant: '無', labelJa: '無', color: '#6ee7b7' },
 ];
 
 const RARITIES = [
@@ -303,7 +303,7 @@ export function CharactersView({
                     display: 'inline-block',
                   }}
                 />
-                {el.label}
+                {language === 'ja' ? el.labelJa : language === 'zh-Hant' ? el.labelHant : el.label}
               </button>
             ))}
 
@@ -553,7 +553,9 @@ export function CharactersView({
                           <span>
                             {pickLocalizedText(language, {
                               ja: dossier.element_name_ja,
-                              zhHant: dossier.element_name_zh,
+                              zhHant: dossier.element_name_zh_hant,
+                              zhHans: dossier.element_name_zh_hans,
+                              zhFallback: dossier.element_name_zh,
                             })}
                           </span>
                         </div>
