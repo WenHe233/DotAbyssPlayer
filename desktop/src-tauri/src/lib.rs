@@ -32,6 +32,7 @@ mod win_job {
     type Bool = i32;
 
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0000_0800;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 
     #[repr(C)]
@@ -92,7 +93,8 @@ mod win_job {
                 }
 
                 let mut info: JobObjectExtendedLimitInformation = zeroed();
-                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                info.basic_limit_information.limit_flags =
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
 
                 let ok = SetInformationJobObject(
                     job,
@@ -180,6 +182,8 @@ impl Drop for BackendProcess {
         self.terminate();
     }
 }
+
+const UPDATER_EXIT_CODE: i32 = 42;
 
 struct Backend(Mutex<Option<BackendProcess>>);
 
@@ -324,6 +328,49 @@ fn data_dir() -> PathBuf {
     }
 }
 
+/// Detect install mode for the runtime self-updater (`portable` / `nsis` / `macos_app` / `appimage` / `deb` / `dev`).
+fn detect_install_mode(app: &tauri::AppHandle) -> &'static str {
+    let backend_rel = if cfg!(windows) {
+        "backend/DotAbyssBackend.exe"
+    } else {
+        "backend/DotAbyssBackend"
+    };
+    if resource_file(app, backend_rel).is_none() {
+        return "dev";
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if portable_data_dir().is_some() {
+            "portable"
+        } else {
+            "nsis"
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let in_app_bundle = std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().contains(".app/Contents/"))
+            .unwrap_or(false);
+        if in_app_bundle {
+            "macos_app"
+        } else {
+            "dev"
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if std::env::var_os("APPIMAGE").is_some() {
+            "appimage"
+        } else {
+            "deb"
+        }
+    }
+}
+
 fn backend_log_path() -> PathBuf {
     data_dir().join("backend.log")
 }
@@ -335,6 +382,11 @@ fn spawn_backend(app: &tauri::AppHandle, port: u16) -> std::io::Result<BackendPr
     let mut cmd = backend_command(app);
     cmd.arg("--host").arg("127.0.0.1").arg("--port").arg(port.to_string());
     cmd.env("DOTABYSS_DATA_DIR", &data);
+    cmd.env("DOTABYSS_APP_PID", std::process::id().to_string());
+    cmd.env("DOTABYSS_INSTALL_MODE", detect_install_mode(app));
+    if let Ok(exe) = std::env::current_exe() {
+        cmd.env("DOTABYSS_APP_EXE", exe);
+    }
 
     // Point the backend at bundled tools if present (packaged / portable build).
     let downloader_rel = if cfg!(windows) {
@@ -443,6 +495,35 @@ fn backend_alive(app: &tauri::AppHandle) -> bool {
     false
 }
 
+fn watch_backend_for_updater_exit(app: tauri::AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(350));
+        let exited_code = if let Some(state) = app.try_state::<Backend>() {
+            match state.0.lock() {
+                Ok(mut guard) => match guard.as_mut() {
+                    Some(proc) => match proc.child.try_wait() {
+                        Ok(Some(status)) => Some(status.code()),
+                        Ok(None) => None,
+                        Err(_) => Some(None),
+                    },
+                    None => Some(None),
+                },
+                Err(_) => Some(None),
+            }
+        } else {
+            Some(None)
+        };
+
+        if let Some(code) = exited_code {
+            if code == Some(UPDATER_EXIT_CODE) {
+                eprintln!("backend exited with code {UPDATER_EXIT_CODE} (self-update restart); exiting shell cleanly");
+                app.exit(0);
+            }
+            break;
+        }
+    });
+}
+
 fn navigate_when_ready(app: tauri::AppHandle, window: WebviewWindow, port: u16) {
     std::thread::spawn(move || {
         for _ in 0..150 {
@@ -473,6 +554,7 @@ pub fn run() {
             match spawn_backend(&handle, port) {
                 Ok(proc) => {
                     app.state::<Backend>().0.lock().unwrap().replace(proc);
+                    watch_backend_for_updater_exit(handle.clone());
                 }
                 Err(e) => {
                     eprintln!("failed to spawn backend: {e}");

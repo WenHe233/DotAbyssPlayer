@@ -29,6 +29,7 @@ import tempfile
 import time
 import urllib.request
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -333,7 +334,65 @@ def stage_vgmstream(target_os: str, should_fetch: bool) -> None:
         )
 
 
-def stage_backend(target_os: str) -> None:
+def write_build_info(rid: str, dest_dir: Path) -> Path:
+    """Inject build_info.json into the frozen backend directory for runtime self-update checks."""
+    app_version = "0.2.0"
+    tauri_conf = TAURI_DIR / "tauri.conf.json"
+    if tauri_conf.is_file():
+        try:
+            app_version = str(json.loads(tauri_conf.read_text(encoding="utf-8")).get("version") or app_version)
+        except Exception:
+            pass
+
+    run_num_raw = (os.environ.get("GITHUB_RUN_NUMBER") or "").strip()
+    build_number = int(run_num_raw) if run_num_raw.isdigit() else 0
+
+    gh_ref = (os.environ.get("GITHUB_REF") or "").strip()
+    gh_ref_name = (os.environ.get("GITHUB_REF_NAME") or "").strip()
+    if gh_ref.startswith("refs/tags/") and gh_ref_name:
+        release_tag = gh_ref_name
+    elif build_number > 0:
+        release_tag = f"build-{build_number}"
+    else:
+        release_tag = ""
+
+    git_sha = (os.environ.get("GITHUB_SHA") or "").strip()
+    if not git_sha:
+        try:
+            proc = subprocess.run(
+                ["git", "rev-parse", "--short=7", "HEAD"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if proc.returncode == 0:
+                git_sha = proc.stdout.strip()
+        except Exception:
+            git_sha = ""
+    if len(git_sha) > 7:
+        git_sha = git_sha[:7]
+
+    repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip() or "WenHe233/DotAbyssPlayer"
+    built_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    payload = {
+        "appVersion": app_version,
+        "releaseTag": release_tag,
+        "buildNumber": build_number,
+        "gitSha": git_sha,
+        "builtAt": built_at,
+        "rid": rid,
+        "repo": repo,
+    }
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    out_path = dest_dir / "build_info.json"
+    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"  wrote build metadata -> {out_path} ({release_tag or app_version}, sha={git_sha or 'local'})", flush=True)
+    return out_path
+
+
+def stage_backend(target_os: str, rid: str) -> None:
     log_step("[4/5] PyInstaller modular FastAPI backend")
     py = resolve_python()
 
@@ -365,6 +424,7 @@ def stage_backend(target_os: str) -> None:
 
     clear_directory_contents(RESOURCES_BACKEND, keep_gitkeep=True)
     copy_tree_contents(dist_backend, RESOURCES_BACKEND, preserve_symlinks=(sys.platform != "win32"))
+    write_build_info(rid, RESOURCES_BACKEND)
 
     backend_exe = RESOURCES_BACKEND / ("DotAbyssBackend.exe" if target_os == "windows" else "DotAbyssBackend")
     chmod_executable(backend_exe)
@@ -593,7 +653,9 @@ def main(argv: list[str] | None = None) -> int:
     stage_vgmstream(target_os, args.fetch_vgmstream)
 
     if not args.skip_backend:
-        stage_backend(target_os)
+        stage_backend(target_os, args.rid)
+    elif RESOURCES_BACKEND.is_dir() and not (RESOURCES_BACKEND / "build_info.json").is_file():
+        write_build_info(args.rid, RESOURCES_BACKEND)
     if not args.skip_shell:
         stage_shell(target_os)
 
