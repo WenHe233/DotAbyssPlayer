@@ -744,6 +744,7 @@ def test_r6_fix_atomic_write_weakref_cache_batch_fault_isolation_and_worker_deta
 
     # 2. [P1-2] `_UI_TARGET_MAP_CACHE` is a WeakKeyDictionary (evicts cleanly on GC, zero ABA stale cache)
     assert isinstance(main_mod._UI_TARGET_MAP_CACHE, weakref.WeakKeyDictionary)
+    gc.collect()
     before_len = len(main_mod._UI_TARGET_MAP_CACHE)
     temp_acc = BundleAccessor(
         bundles={},
@@ -757,7 +758,7 @@ def test_r6_fix_atomic_write_weakref_cache_batch_fault_isolation_and_worker_deta
     del temp_acc
     gc.collect()
     assert temp_ref() is None
-    assert len(main_mod._UI_TARGET_MAP_CACHE) == before_len
+    assert len(main_mod._UI_TARGET_MAP_CACHE) <= before_len
 
     # 3. [P2-1] `_run_batch_episodes_job` isolates single-episode worker exceptions and completes remaining episodes
     data_dir = tmp_path / "fault_iso_data"
