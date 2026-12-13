@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'preact/hooks';
 import {
+  ArrowUpCircle,
   Check,
   FolderOpen,
   Globe,
@@ -14,11 +15,13 @@ import {
 import { apiClient } from '../../api/client';
 import type {
   AppSettings,
+  AppUpdateCheckResponse,
   AudioSettings,
   DisplayLanguage,
   I18nDisplaySettings,
   TranslationSourceId,
 } from '../../types/contracts';
+import { formatInstallModeLabel } from './AppUpdateModal';
 
 export function formatSyncedAt(iso?: string | null): string {
   if (!iso) return '';
@@ -42,6 +45,12 @@ export interface SettingsModalProps {
   onTranslationsSynced?: () => void;
   onUpdateI18n: (patch: Partial<I18nDisplaySettings>) => void;
   onUpdateAudio: (patch: Partial<AudioSettings>) => void;
+  updateCheck?: AppUpdateCheckResponse | null;
+  checkingAppUpdate?: boolean;
+  includePrerelease?: boolean;
+  onToggleIncludePrerelease?: (next: boolean) => void;
+  onCheckAppUpdate?: () => void;
+  onOpenAppUpdateModal?: () => void;
 }
 
 export function SettingsModal({
@@ -54,6 +63,12 @@ export function SettingsModal({
   onTranslationsSynced,
   onUpdateI18n,
   onUpdateAudio,
+  updateCheck = null,
+  checkingAppUpdate = false,
+  includePrerelease = true,
+  onToggleIncludePrerelease,
+  onCheckAppUpdate,
+  onOpenAppUpdateModal,
 }: SettingsModalProps) {
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [saving, setSaving] = useState(false);
@@ -653,6 +668,107 @@ export function SettingsModal({
                   setDraft({ ...draft, llmModel: (e.currentTarget as HTMLInputElement).value })
                 }
               />
+            </div>
+          </section>
+
+          {/* Section 4: App Version & Auto-Update */}
+          <section
+            data-testid="settings-app-update-section"
+            style={{
+              padding: '16px 18px',
+              borderRadius: 'var(--abyss-radius-md)',
+              background: 'rgba(255, 255, 255, 0.03)',
+              border: '1px solid var(--abyss-border-subtle)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '10px',
+              fontSize: '13px',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontWeight: 750, color: 'var(--abyss-gold-bright)' }}>
+                <ArrowUpCircle size={15} />
+                <span>软件版本与检查更新</span>
+              </div>
+              {updateCheck?.hasUpdate && updateCheck.latest ? (
+                <span className="ab-badge ab-badge-gold" data-testid="settings-update-status-badge">
+                  发现新版本 {updateCheck.latest.tag}
+                </span>
+              ) : updateCheck && !updateCheck.error ? (
+                <span className="ab-badge ab-badge-emerald" data-testid="settings-update-status-badge">
+                  已是最新版本
+                </span>
+              ) : updateCheck?.error ? (
+                <span className="ab-badge ab-badge-r18" data-testid="settings-update-status-badge">
+                  检查失败
+                </span>
+              ) : (
+                <span className="ab-badge" data-testid="settings-update-status-badge">
+                  尚未检查
+                </span>
+              )}
+            </div>
+
+            <div style={{ fontSize: '12px', color: 'var(--abyss-text-secondary)', lineHeight: 1.6 }}>
+              {updateCheck?.current ? (
+                <>
+                  当前版本：<code>v{updateCheck.current.appVersion}</code>
+                  {updateCheck.current.releaseTag ? ` · Tag ${updateCheck.current.releaseTag}` : ''}
+                  {updateCheck.current.gitSha ? ` · SHA ${updateCheck.current.gitSha.slice(0, 7)}` : ''}
+                  {` · ${formatInstallModeLabel(updateCheck.current.installMode)}`}
+                </>
+              ) : (
+                '点击右侧「检查更新」获取当前构建信息并对比 GitHub 最新版本。'
+              )}
+            </div>
+
+            <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer' }}>
+              <span>接收开发预发布版本（Pre-release / build-N 自动构建通道）</span>
+              <input
+                type="checkbox"
+                aria-label="开发预发布通道"
+                checked={includePrerelease}
+                onChange={(e) =>
+                  onToggleIncludePrerelease?.((e.currentTarget as HTMLInputElement).checked)
+                }
+              />
+            </label>
+
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
+              <span style={{ fontSize: '12px', color: 'var(--abyss-text-muted)' }}>
+                {updateCheck?.error
+                  ? `最近错误：${updateCheck.error}`
+                  : updateCheck?.checkedAt
+                    ? `上次检查：${formatSyncedAt(updateCheck.checkedAt)}`
+                    : '自动更新会校验 SHA-256 并完整保留本地数据目录。'}
+              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                {updateCheck?.hasUpdate && onOpenAppUpdateModal && (
+                  <button
+                    type="button"
+                    className="ab-btn ab-btn-gold ab-btn-sm"
+                    data-testid="settings-open-update-modal-btn"
+                    onClick={onOpenAppUpdateModal}
+                  >
+                    <ArrowUpCircle size={13} />
+                    <span>立即查看并更新</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="ab-btn ab-btn-sm"
+                  data-testid="settings-check-update-btn"
+                  disabled={checkingAppUpdate}
+                  onClick={() => onCheckAppUpdate?.()}
+                >
+                  {checkingAppUpdate ? (
+                    <Loader2 size={13} className="ab-spin" />
+                  ) : (
+                    <RefreshCw size={13} />
+                  )}
+                  <span>{checkingAppUpdate ? '正在检查…' : '手动检查更新'}</span>
+                </button>
+              </div>
             </div>
           </section>
 

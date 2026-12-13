@@ -1,5 +1,6 @@
 import { AlertTriangle, Loader2, RefreshCw, X } from 'lucide-preact';
 import type { DownloadJobInfo } from '../../types/contracts';
+import { formatBytes, formatJobPhase, formatSpeedBps } from './DownloadManagerModal';
 
 export interface EpisodePrepareOverlayProps {
   visible: boolean;
@@ -21,6 +22,9 @@ export function EpisodePrepareOverlay({
   if (!visible) return null;
 
   const progress = job ? Math.max(6, Math.min(100, Math.round(job.progress || 0))) : 35;
+  const phaseLabel = formatJobPhase(job?.phase);
+  const bytesText = formatBytes(job?.bytes_downloaded);
+  const speedText = formatSpeedBps(job?.speed_bps);
 
   return (
     <div className="prepare-curtain">
@@ -50,8 +54,20 @@ export function EpisodePrepareOverlay({
             <div style={{ display: 'flex', justifyContent: 'center' }}>
               <Loader2 size={34} className="ab-spin" color="var(--abyss-gold-bright)" />
             </div>
-            <div style={{ fontSize: '16.5px', fontWeight: 760, color: 'var(--abyss-gold-bright)' }}>
-              {episodeTitle}
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <div style={{ fontSize: '16.5px', fontWeight: 760, color: 'var(--abyss-gold-bright)' }}>
+                {episodeTitle}
+              </div>
+              {phaseLabel && (
+                <span
+                  data-testid="prepare-phase-badge"
+                  className={`ab-badge ${
+                    job?.phase === 'downloading' ? 'ab-badge-cyan' : 'ab-badge-gold'
+                  }`}
+                >
+                  {phaseLabel}
+                </span>
+              )}
             </div>
             <div style={{ fontSize: '13px', color: 'var(--abyss-text-secondary)' }}>
               {job?.current_step || '正在按需解析剧本依赖并提取舞台资产 (P0 高优流式管线)…'}
@@ -62,9 +78,12 @@ export function EpisodePrepareOverlay({
             </div>
 
             <div
+              data-testid="prepare-telemetry"
               style={{
                 display: 'flex',
                 justifyContent: 'space-between',
+                gap: '8px',
+                flexWrap: 'wrap',
                 fontSize: '11.5px',
                 color: 'var(--abyss-text-muted)',
                 fontVariantNumeric: 'tabular-nums',
@@ -73,15 +92,24 @@ export function EpisodePrepareOverlay({
               <span>
                 {job
                   ? [
+                      job.download_total && job.download_total > 0
+                        ? `下载 ${job.download_completed ?? 0}/${job.download_total}`
+                        : '',
                       job.l1_hits ? `本地客户端直读 ${job.l1_hits}` : '',
                       job.l2_hits ? `CAS命中 ${job.l2_hits}` : '',
                       job.l3_downloads ? `云端拉取 ${job.l3_downloads}` : '',
+                      bytesText,
                     ]
                       .filter(Boolean)
                       .join(' · ') || 'P0 抢占就绪中'
                   : '准备舞台渲染上下文…'}
               </span>
-              <span>{job ? `${Math.round(job.progress || 0)}%` : '…'}</span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                {speedText && (
+                  <span style={{ color: '#7dd3fc', fontWeight: 700 }}>{speedText}</span>
+                )}
+                <span>{job ? `${Math.round(job.progress || 0)}%` : '…'}</span>
+              </span>
             </div>
 
             <div style={{ marginTop: '4px' }}>

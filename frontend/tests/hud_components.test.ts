@@ -1,15 +1,24 @@
 import { h, render } from 'preact';
 import { describe, expect, it, vi } from 'vitest';
 import { apiClient, normalizeAppSettings, normalizeTranslationStats } from '../src/api/client';
+import { CharactersView, rarityLabel } from '../src/ui/hub/CharactersView';
+import { HubTopBar } from '../src/ui/hub/HubTopBar';
 import { DialogBox } from '../src/ui/hud/DialogBox';
 import { DotBalloonOverlay } from '../src/ui/hud/DotBalloonOverlay';
+import { AppUpdateModal } from '../src/ui/modals/AppUpdateModal';
+import { DownloadManagerModal } from '../src/ui/modals/DownloadManagerModal';
+import { EpisodePrepareOverlay } from '../src/ui/modals/EpisodePrepareOverlay';
 import { SettingsModal, formatSyncedAt } from '../src/ui/modals/SettingsModal';
 import type {
   AppSettings,
+  AppUpdateCheckResponse,
   AudioSettings,
+  CharacterSummary,
   DialogueHudState,
   DotBalloonRenderItem,
+  DownloadJobInfo,
   I18nDisplaySettings,
+  ResourceStatusResponse,
 } from '../src/types/contracts';
 
 describe('Round 4 HUD Components: DialogBox windowFadeAlpha & NineSliceBalloonCanvas', () => {
@@ -611,6 +620,595 @@ describe('Round 5 SettingsModal & Translation Source API', () => {
       expect(host.textContent).toContain('设置已保存并生效 ✓');
     } finally {
       globalThis.fetch = origFetch;
+      render(null, host);
+    }
+  });
+});
+
+describe('Round 6 Upgrades: CharactersView LE Filter, Dual-Phase Telemetry, Auto-Updater & 3-Section Resource Dashboard', () => {
+  it('Item 1: preserves rarityLabel(4) === LE, hides LE chip when full roster lacks rarity=4, keeps it across filters, and auto-clears if dropped', async () => {
+    expect(rarityLabel(4)).toBe('LE');
+    expect(rarityLabel(3)).toBe('SSR');
+
+    const host = document.createElement('div');
+    const ssrChara: CharacterSummary = {
+      id: 1001,
+      name_ja: 'ソフィア',
+      name_zh_hans: '索菲娅',
+      rarity: 3,
+      element_id: 1,
+      union_id: 1,
+    };
+    const leChara: CharacterSummary = {
+      id: 9999,
+      name_ja: 'アビス',
+      name_zh_hans: '深渊之主',
+      rarity: 4,
+      element_id: 5,
+      union_id: 2,
+    };
+
+    let roster: CharacterSummary[] = [ssrChara];
+    const listSpy = vi.spyOn(apiClient, 'listCharacters').mockImplementation(async (q) => {
+      const items = roster.filter((c) => {
+        if (q?.element_id !== undefined && q.element_id !== null && c.element_id !== q.element_id) {
+          return false;
+        }
+        if (q?.rarity !== undefined && q.rarity !== null && c.rarity !== q.rarity) {
+          return false;
+        }
+        return true;
+      });
+      return { items, total: items.length };
+    });
+
+    const renderView = (refreshTick: number) =>
+      render(
+        h(CharactersView, {
+          language: 'zh-Hans',
+          sfwMode: false,
+          hideNtr: false,
+          onPlayEpisode: () => {},
+          onToggleFavorite: () => {},
+          onQueueCharacterDownload: () => {},
+          refreshTick,
+        }),
+        host
+      );
+
+    const waitUntil = async (predicate: () => boolean, timeoutMs = 500) => {
+      const start = Date.now();
+      while (!predicate()) {
+        if (Date.now() - start > timeoutMs) break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    };
+
+    try {
+      // 1. Full roster has NO rarity=4 -> LE chip hidden (only SSR / SR / R)
+      renderView(0);
+      await waitUntil(() => listSpy.mock.calls.length >= 1);
+      await new Promise((r) => setTimeout(r, 30));
+      const chipsWithoutLe = Array.from(host.querySelectorAll('button.hub-chip')).map((b) =>
+        b.textContent?.trim()
+      );
+      expect(chipsWithoutLe).toContain('SSR');
+      expect(chipsWithoutLe).not.toContain('LE');
+
+      // 2. Full roster now includes a rarity=4 character -> refreshTick reveals LE chip
+      roster = [ssrChara, leChara];
+      renderView(1);
+      await waitUntil(() =>
+        Array.from(host.querySelectorAll('button.hub-chip')).some((b) => b.textContent?.trim() === 'LE')
+      );
+      const leBtn = Array.from(host.querySelectorAll('button.hub-chip')).find(
+        (b) => b.textContent?.trim() === 'LE'
+      );
+      expect(leBtn).toBeDefined();
+
+      // 3. Filter by element "火" (which has NO LE characters) -> LE chip MUST stay visible!
+      const fireBtn = Array.from(host.querySelectorAll('button.hub-chip')).find((b) =>
+        b.textContent?.includes('火')
+      ) as HTMLButtonElement | undefined;
+      expect(fireBtn).toBeDefined();
+      const callsBeforeFire = listSpy.mock.calls.length;
+      fireBtn!.click();
+      await waitUntil(() => listSpy.mock.calls.length > callsBeforeFire);
+      await new Promise((r) => setTimeout(r, 20));
+      const leBtnAfterFilter = Array.from(host.querySelectorAll('button.hub-chip')).find(
+        (b) => b.textContent?.trim() === 'LE'
+      ) as HTMLButtonElement | undefined;
+      expect(leBtnAfterFilter).toBeDefined();
+
+      // 4. Select LE rarity=4, then full roster drops rarity=4 -> LE chip hides and rarity auto-clears!
+      const callsBeforeLe = listSpy.mock.calls.length;
+      leBtnAfterFilter!.click();
+      await waitUntil(() => listSpy.mock.calls.length > callsBeforeLe);
+      roster = [ssrChara];
+      renderView(2);
+      await waitUntil(
+        () =>
+          !Array.from(host.querySelectorAll('button.hub-chip')).some(
+            (b) => b.textContent?.trim() === 'LE'
+          )
+      );
+      const leBtnAfterDrop = Array.from(host.querySelectorAll('button.hub-chip')).find(
+        (b) => b.textContent?.trim() === 'LE'
+      );
+      expect(leBtnAfterDrop).toBeUndefined();
+      // Subsequent fetch should have cleared rarity=4 back to null
+      await waitUntil(() => {
+        const lastCall = listSpy.mock.calls[listSpy.mock.calls.length - 1]?.[0];
+        return lastCall?.rarity === null;
+      });
+      expect(listSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ rarity: null })
+      );
+    } finally {
+      listSpy.mockRestore();
+      render(null, host);
+    }
+  });
+
+  it('Item 5: displays dual-phase badges, downloaded bytes, and live MB/s speed in EpisodePrepareOverlay', () => {
+    const host = document.createElement('div');
+    const job: DownloadJobInfo = {
+      job_id: 'p0_live_1',
+      kind: 'prepare_episode',
+      priority: 'P0',
+      status: 'running',
+      progress: 62,
+      phase: 'downloading',
+      download_completed: 12,
+      download_total: 20,
+      bytes_downloaded: 44_564_480, // 42.5 MB
+      speed_bps: 14_889_779, // 14.2 MB/s
+      current_step: '并发拉取舞台与音频束…',
+      l3_downloads: 12,
+    };
+
+    try {
+      render(
+        h(EpisodePrepareOverlay, {
+          visible: true,
+          episodeTitle: '第1章 第1话',
+          job,
+          error: null,
+          onCancel: () => {},
+          onRetry: () => {},
+        }),
+        host
+      );
+
+      expect(host.querySelector('[data-testid="prepare-phase-badge"]')?.textContent).toBe('下载中');
+      const telemetry = host.querySelector('[data-testid="prepare-telemetry"]')?.textContent || '';
+      expect(telemetry).toContain('下载 12/20');
+      expect(telemetry).toContain('42.5 MB');
+      expect(telemetry).toContain('14.2 MB/s');
+      expect(telemetry).toContain('62%');
+
+      render(
+        h(EpisodePrepareOverlay, {
+          visible: true,
+          episodeTitle: '第1章 第1话',
+          job: { ...job, phase: 'extracting', progress: 88, speed_bps: 0 },
+          error: null,
+          onCancel: () => {},
+          onRetry: () => {},
+        }),
+        host
+      );
+      expect(host.querySelector('[data-testid="prepare-phase-badge"]')?.textContent).toBe('解包中');
+    } finally {
+      render(null, host);
+    }
+  });
+
+  it('Item 6: wires HubTopBar update badge, SettingsModal update card, AppUpdateModal progress/manual flow, and updater API endpoints', async () => {
+    const host = document.createElement('div');
+    const checkResp: AppUpdateCheckResponse = {
+      current: {
+        appVersion: '2.0.0',
+        releaseTag: 'build-10',
+        buildNumber: 10,
+        gitSha: 'dc5e543abcdef',
+        builtAt: '2026-12-12T14:00:00Z',
+        installMode: 'portable',
+        platform: 'win32',
+        repo: 'WenHe233/DotAbyssPlayer',
+      },
+      hasUpdate: true,
+      canAutoApply: true,
+      latest: {
+        tag: 'build-11',
+        name: 'DotAbyssPlayer build-11',
+        body: '- 新增软件自动更新\n- 下载流水线提速 3x',
+        isPrerelease: true,
+        publishedAt: '2026-12-13T08:00:00Z',
+        htmlUrl: 'https://github.com/WenHe233/DotAbyssPlayer/releases/tag/build-11',
+        assetName: 'DotAbyssPlayer-win-x64-portable.zip',
+        assetSize: 120 * 1024 * 1024,
+        downloadUrl: 'https://github.com/WenHe233/DotAbyssPlayer/releases/download/build-11/portable.zip',
+        sha256Url: 'https://github.com/WenHe233/DotAbyssPlayer/releases/download/build-11/SHA256SUMS.txt',
+      },
+      checkedAt: '2026-12-13T08:05:00Z',
+    };
+
+    const onOpenUpdater = vi.fn();
+    const onSkipVersion = vi.fn();
+    const onStartApply = vi.fn();
+    const onOpenFolder = vi.fn();
+    const onTogglePre = vi.fn();
+    const onCheckManual = vi.fn();
+
+    try {
+      // 1. HubTopBar badge
+      render(
+        h(HubTopBar, {
+          activeTab: 'main',
+          onSelectTab: () => {},
+          language: 'zh-Hans',
+          onChangeLanguage: () => {},
+          sfwMode: false,
+          onToggleSfw: () => {},
+          activeJobs: [],
+          overview: null,
+          onOpenJobs: () => {},
+          onOpenSettings: () => {},
+          updateAvailable: true,
+          latestUpdateTag: 'build-11',
+          onOpenUpdater,
+        }),
+        host
+      );
+      const badgeBtn = host.querySelector('[data-testid="hub-update-badge"]') as HTMLButtonElement | null;
+      expect(badgeBtn).not.toBeNull();
+      expect(badgeBtn!.textContent).toBe('有更新');
+      expect(badgeBtn!.title).toContain('build-11');
+      badgeBtn!.click();
+      expect(onOpenUpdater).toHaveBeenCalledTimes(1);
+
+      // 2. SettingsModal software version & update card
+      render(
+        h(SettingsModal, {
+          open: true,
+          settings: {
+            profile: 'windows-dmm-r18',
+            useLocalClient: true,
+            localClientDir: '',
+            sfwMode: false,
+            hideNtr: false,
+          },
+          i18nSettings: {
+            language: 'zh-Hans',
+            bilingualMode: 'zh_with_ja_sub',
+            showRuby: true,
+            enableAiFallback: false,
+          },
+          audioSettings: {
+            masterVolume: 0.85,
+            bgmVolume: 0.7,
+            seVolume: 0.8,
+            voiceVolume: 1,
+            muted: false,
+            autoWaitVoice: true,
+          },
+          onClose: () => {},
+          onSettingsUpdated: () => {},
+          onUpdateI18n: () => {},
+          onUpdateAudio: () => {},
+          updateCheck: checkResp,
+          includePrerelease: true,
+          onToggleIncludePrerelease: onTogglePre,
+          onCheckAppUpdate: onCheckManual,
+          onOpenAppUpdateModal: onOpenUpdater,
+        }),
+        host
+      );
+      const updSection = host.querySelector('[data-testid="settings-app-update-section"]');
+      expect(updSection?.textContent).toContain('v2.0.0');
+      expect(updSection?.textContent).toContain('build-10');
+      expect(updSection?.textContent).toContain('dc5e543');
+      expect(updSection?.textContent).toContain('Windows 便携版');
+      expect(host.querySelector('[data-testid="settings-update-status-badge"]')?.textContent).toContain(
+        '发现新版本 build-11'
+      );
+      const preCheckbox = host.querySelector('input[aria-label="开发预发布通道"]') as HTMLInputElement | null;
+      expect(preCheckbox?.checked).toBe(true);
+      preCheckbox!.checked = false;
+      preCheckbox!.dispatchEvent(new Event('change', { bubbles: true }));
+      expect(onTogglePre).toHaveBeenCalledWith(false);
+      (host.querySelector('[data-testid="settings-check-update-btn"]') as HTMLButtonElement).click();
+      expect(onCheckManual).toHaveBeenCalledTimes(1);
+      const openUpdBtn = host.querySelector(
+        '[data-testid="settings-open-update-modal-btn"]'
+      ) as HTMLButtonElement | null;
+      expect(openUpdBtn?.textContent).toContain('立即查看并更新');
+      openUpdBtn!.click();
+      expect(onOpenUpdater).toHaveBeenCalledTimes(2);
+
+      // 3. AppUpdateModal idle -> apply -> manual (.deb / dev) with open-folder
+      render(
+        h(AppUpdateModal, {
+          open: true,
+          checkResult: checkResp,
+          checking: false,
+          progress: null,
+          onClose: () => {},
+          onSkipVersion,
+          onRecheck: () => {},
+          onStartApply,
+          onOpenFolder,
+        }),
+        host
+      );
+      expect(host.textContent).toContain('新增软件自动更新');
+      expect(host.textContent).toContain('立即下载并自动更新');
+      (host.querySelector('[data-testid="updater-apply-btn"]') as HTMLButtonElement).click();
+      expect(onStartApply).toHaveBeenCalledTimes(1);
+      (host.querySelector('[data-testid="updater-skip-btn"]') as HTMLButtonElement).click();
+      expect(onSkipVersion).toHaveBeenCalledWith('build-11');
+
+      render(
+        h(AppUpdateModal, {
+          open: true,
+          checkResult: { ...checkResp, canAutoApply: false },
+          checking: false,
+          progress: {
+            stage: 'manual',
+            progress: 100,
+            bytesDownloaded: 120 * 1024 * 1024,
+            totalBytes: 120 * 1024 * 1024,
+            speedBps: 0,
+            message: '安装包已校验并落盘，请手动安装。',
+            filePath: '/tmp/dotabyss/DotAbyssPlayer_2.0.0_amd64.deb',
+          },
+          onClose: () => {},
+          onSkipVersion,
+          onRecheck: () => {},
+          onStartApply,
+          onOpenFolder,
+        }),
+        host
+      );
+      expect(host.querySelector('[data-testid="updater-stage-badge"]')?.textContent).toContain('待手动安装');
+      expect(host.querySelector('[data-testid="updater-manual-path"]')?.textContent).toBe(
+        '/tmp/dotabyss/DotAbyssPlayer_2.0.0_amd64.deb'
+      );
+      (host.querySelector('[data-testid="updater-open-folder-btn"]') as HTMLButtonElement).click();
+      expect(onOpenFolder).toHaveBeenCalledWith('/tmp/dotabyss/DotAbyssPlayer_2.0.0_amd64.deb');
+
+      // 4. API endpoints smoke test
+      const origFetch = globalThis.fetch;
+      const calls: Array<{ url: string; method?: string }> = [];
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push({ url: String(input), method: init?.method });
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as unknown as typeof fetch;
+      try {
+        await apiClient.checkAppUpdate(false);
+        await apiClient.applyAppUpdate({
+          tag: 'build-11',
+          assetName: 'portable.zip',
+          downloadUrl: 'https://github.com/WenHe233/DotAbyssPlayer/releases/download/build-11/portable.zip',
+        });
+        await apiClient.openUpdaterFolder('/tmp/a.deb');
+        expect(calls).toEqual([
+          { url: '/api/updater/check?include_prerelease=false', method: undefined },
+          { url: '/api/updater/apply', method: 'POST' },
+          { url: '/api/updater/open-folder', method: 'POST' },
+        ]);
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    } finally {
+      render(null, host);
+    }
+  });
+
+  it('Item 7 + Item 5: renders 3-section DownloadManagerModal dashboard, resource update golden banner, one-click fill, section batching, and dual-phase job speed', async () => {
+    const host = document.createElement('div');
+    const mockStatus: ResourceStatusResponse = {
+      allReady: false,
+      uiPack: { ready: false, extractedCount: 120, totalCount: 300, missingCount: 180 },
+      episodes: { total: 996, cached: 400, missing: 596 },
+      sections: [
+        { section: 'main', label: '主线剧情', total: 120, cached: 100, missing: 20 },
+        { section: 'event', label: '活动与支线', total: 276, cached: 100, missing: 176 },
+        { section: 'character', label: '角色与日常', total: 400, cached: 150, missing: 250 },
+        { section: 'r18', label: '寝室回想', total: 200, cached: 50, missing: 150 },
+      ],
+      localImportableCount: 42,
+      localAssetVersion: '1050',
+      localMasterVersion: '20261212',
+      lastSyncedAt: '2026-12-12T10:00:00Z',
+    };
+
+    const statusSpy = vi.spyOn(apiClient, 'getResourcesStatus').mockResolvedValue(mockStatus);
+    const checkSpy = vi.spyOn(apiClient, 'checkResourceUpdate').mockResolvedValue({
+      hasUpdate: true,
+      localAssetVersion: '1050',
+      remoteAssetVersion: '1055',
+      localMasterVersion: '20261212',
+      remoteMasterVersion: '20261213',
+      isMaintenance: false,
+      checkedAt: '2026-12-13T08:00:00Z',
+      message: '检测到新活动数据',
+    });
+    const syncSpy = vi.spyOn(apiClient, 'syncLibrary').mockResolvedValue({
+      ok: true,
+      overview: {
+        total_episodes: 999,
+        total_scripts: 1400,
+        total_characters: 92,
+        cached_episodes: 400,
+        translated_episodes: 996,
+        ui_pack_ready: false,
+        meta_synced: true,
+        asset_version: '1055',
+        collections: [],
+      },
+      added_episodes: 3,
+      added_characters: 1,
+      previous_asset_version: '1050',
+      asset_version: '1055',
+      master_version: '20261213',
+    });
+    const createJobSpy = vi.spyOn(apiClient, 'createJob').mockResolvedValue({
+      job_id: 'p1_new',
+      kind: 'batch_download',
+      priority: 'P1',
+      status: 'queued',
+      progress: 0,
+    });
+    const onJobsChanged = vi.fn();
+
+    const activeJobs: DownloadJobInfo[] = [
+      {
+        job_id: 'p1_ui_1',
+        kind: 'ui_pack',
+        priority: 'P1',
+        status: 'running',
+        title: '提取图鉴大厅视觉封面与头像包',
+        progress: 48,
+        phase: 'downloading',
+        download_completed: 24,
+        download_total: 50,
+        completed_steps: 120,
+        total_steps: 300,
+        bytes_downloaded: 31_457_280, // 30.0 MB
+        speed_bps: 14_889_779, // 14.2 MB/s
+        current_step: '下载并并行解包 UI 图鉴束…',
+      },
+    ];
+
+    const baseSettings: AppSettings = {
+      profile: 'windows-dmm-r18',
+      useLocalClient: true,
+      localClientDir: '',
+      localClientDetected: true,
+      localClientCachedBundles: 500,
+      sfwMode: false,
+      hideNtr: false,
+      downloadConcurrency: 8,
+    };
+
+    try {
+      render(
+        h(DownloadManagerModal, {
+          open: true,
+          jobs: activeJobs,
+          overview: null,
+          settings: baseSettings,
+          refreshSignal: 0,
+          onClose: () => {},
+          onJobsChanged,
+          onOpenSettings: () => {},
+        }),
+        host
+      );
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(statusSpy).toHaveBeenCalledTimes(1);
+
+      // Middle: yellow verdict bar + all 5 rows visible
+      const verdictBar = host.querySelector('[data-testid="resources-verdict-bar"]');
+      expect(verdictBar?.getAttribute('data-verdict')).toBe('yellow');
+      expect(host.querySelector('[data-testid="resource-row-ui_pack"]')?.textContent).toContain('120 / 300 项');
+      expect(host.querySelector('[data-testid="resource-row-main"]')?.textContent).toContain('100 / 120 话');
+      expect(host.querySelector('[data-testid="resource-row-event"]')?.textContent).toContain('100 / 276 话');
+      expect(host.querySelector('[data-testid="resource-row-character"]')?.textContent).toContain('150 / 400 话');
+      expect(host.querySelector('[data-testid="resource-row-r18"]')?.textContent).toContain('50 / 200 话');
+      expect(host.textContent).toContain('42 话已下载剧本');
+
+      // Bottom: dual-phase badge & live speed in job queue
+      expect(host.querySelector('[data-testid="job-phase-badge"]')?.textContent).toBe('下载中');
+      const jobTel = host.querySelector('[data-testid="job-telemetry"]')?.textContent || '';
+      expect(jobTel).toContain('下载 24/50');
+      expect(jobTel).toContain('30.0 MB');
+      expect(jobTel).toContain('14.2 MB/s');
+
+      // Top: check game resource update -> golden banner -> [P1-3] failed meta_refreshed keeps banner & shows error
+      (host.querySelector('[data-testid="check-resource-update-btn"]') as HTMLButtonElement).click();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(checkSpy).toHaveBeenCalledTimes(1);
+      expect(host.querySelector('[data-testid="resource-update-banner"]')?.textContent).toContain('1055');
+
+      syncSpy.mockResolvedValueOnce({
+        ok: true,
+        meta_refreshed: false,
+        cli_error: 'remote catalog timeout',
+        overview: {
+          total_episodes: 996,
+          total_scripts: 1397,
+          total_characters: 91,
+          cached_episodes: 400,
+          translated_episodes: 996,
+          ui_pack_ready: false,
+          meta_synced: true,
+          asset_version: '1050',
+          collections: [],
+        },
+      });
+      (host.querySelector('[data-testid="apply-resource-update-btn"]') as HTMLButtonElement).click();
+      await new Promise((r) => setTimeout(r, 20));
+      // Banner MUST remain visible and NO green success notice!
+      expect(host.querySelector('[data-testid="resource-update-banner"]')).not.toBeNull();
+      expect(host.querySelector('[data-testid="resource-sync-notice"]')).toBeNull();
+      expect(host.textContent).toContain('远端主数据刷新失败');
+      expect(host.textContent).toContain('remote catalog timeout');
+
+      // Retry succeeds -> clears banner and shows green notice with added counts
+      (host.querySelector('[data-testid="apply-resource-update-btn"]') as HTMLButtonElement).click();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(syncSpy).toHaveBeenCalledWith({ sync_translations: true, force_meta_refresh: true });
+      expect(host.querySelector('[data-testid="resource-update-banner"]')).toBeNull();
+      expect(host.querySelector('[data-testid="resource-sync-notice"]')?.textContent).toContain(
+        '新增 3 话剧情 / 1 名角色'
+      );
+
+      // Click per-section R18 download button
+      const r18Btn = host.querySelector('[data-testid="resource-row-r18"] button') as HTMLButtonElement | null;
+      expect(r18Btn).not.toBeNull();
+      r18Btn!.click();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(createJobSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'batch_download', section: 'r18' })
+      );
+
+      // Click "一键补齐全部未下载资源" -> queues ui_pack + batch_download
+      createJobSpy.mockClear();
+      (host.querySelector('[data-testid="download-all-missing-btn"]') as HTMLButtonElement).click();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(createJobSpy).toHaveBeenCalledWith({ kind: 'ui_pack' });
+      expect(createJobSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'batch_download' })
+      );
+
+      // SFW mode hides R18 row
+      render(
+        h(DownloadManagerModal, {
+          open: true,
+          jobs: activeJobs,
+          overview: null,
+          settings: { ...baseSettings, sfwMode: true },
+          refreshSignal: 1,
+          onClose: () => {},
+          onJobsChanged,
+          onOpenSettings: () => {},
+        }),
+        host
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      expect(host.querySelector('[data-testid="resource-row-r18"]')).toBeNull();
+    } finally {
+      statusSpy.mockRestore();
+      checkSpy.mockRestore();
+      syncSpy.mockRestore();
+      createJobSpy.mockRestore();
       render(null, host);
     }
   });

@@ -1,5 +1,8 @@
 import type {
+  ApplyUpdateRequest,
+  ApplyUpdateResponse,
   AppSettings,
+  AppUpdateCheckResponse,
   CharacterDetail,
   CharacterSummary,
   DownloadJobInfo,
@@ -9,11 +12,15 @@ import type {
   EventSubType,
   LibraryOverview,
   LoreEntry,
+  ResourceStatusResponse,
+  ResourceUpdateCheckResponse,
   ScriptTranslationPayload,
   SearchResultItem,
   StorySection,
+  SyncLibraryResponse,
   TranslationSourceId,
   TranslationSourceStats,
+  UpdaterProgressState,
   UserEpisodeState,
 } from '../types/contracts';
 
@@ -60,6 +67,7 @@ export interface CreateJobPayload {
   collection_id?: string;
   character_id?: number;
   episode_uids?: string[];
+  title?: string;
 }
 
 export interface PickClientDirResponse {
@@ -236,10 +244,44 @@ export const apiClient = {
   async syncLibrary(opts?: {
     sync_translations?: boolean;
     force_online?: boolean;
-  }): Promise<{ ok: boolean; job?: DownloadJobInfo; overview: LibraryOverview }> {
+    force_meta_refresh?: boolean;
+  }): Promise<SyncLibraryResponse> {
     return requestJson('/api/sync', {
       method: 'POST',
-      body: JSON.stringify(opts ?? { sync_translations: true }),
+      body: JSON.stringify(opts ?? { sync_translations: true, force_meta_refresh: true }),
+    });
+  },
+
+  async getResourcesStatus(): Promise<ResourceStatusResponse> {
+    return requestJson('/api/resources/status');
+  },
+
+  async checkResourceUpdate(): Promise<ResourceUpdateCheckResponse> {
+    return requestJson('/api/resources/check-update', {
+      method: 'POST',
+    });
+  },
+
+  async checkAppUpdate(includePrerelease = true): Promise<AppUpdateCheckResponse> {
+    const qs = `?include_prerelease=${includePrerelease ? 'true' : 'false'}`;
+    return requestJson(`/api/updater/check${qs}`);
+  },
+
+  async applyAppUpdate(req: ApplyUpdateRequest): Promise<ApplyUpdateResponse> {
+    return requestJson('/api/updater/apply', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  },
+
+  async getUpdaterStatus(): Promise<UpdaterProgressState> {
+    return requestJson('/api/updater/status');
+  },
+
+  async openUpdaterFolder(filePath?: string | null): Promise<{ ok: boolean; path?: string }> {
+    return requestJson('/api/updater/open-folder', {
+      method: 'POST',
+      body: JSON.stringify(filePath ? { filePath } : {}),
     });
   },
 

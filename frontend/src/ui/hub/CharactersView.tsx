@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Download, Loader2, Search, User, Users, X } from 'lucide-preact';
 import { apiClient } from '../../api/client';
 import {
@@ -40,7 +40,7 @@ const RARITIES = [
   { id: 1, label: 'R' },
 ];
 
-function rarityLabel(r?: number | null): string {
+export function rarityLabel(r?: number | null): string {
   if (r === 4) return 'LE';
   if (r === 3) return 'SSR';
   if (r === 2) return 'SR';
@@ -70,6 +70,8 @@ export function CharactersView({
   refreshTick,
 }: CharactersViewProps) {
   const [characters, setCharacters] = useState<CharacterSummary[]>([]);
+  const [hasLeRarity, setHasLeRarity] = useState(false);
+  const fullCatalogTickRef = useRef<number | null>(null);
   const [loading, setLoading] = useState(false);
 
   const [unionId, setUnionId] = useState<number | null>(null);
@@ -90,6 +92,16 @@ export function CharactersView({
 
   useEffect(() => {
     let cancelled = false;
+    const isUnfiltered =
+      unionId === null &&
+      elementId === null &&
+      rarity === null &&
+      !onlyR18 &&
+      !onlySkin &&
+      !onlyTranslated;
+    if (isUnfiltered) {
+      fullCatalogTickRef.current = refreshTick;
+    }
     setLoading(true);
     apiClient
       .listCharacters({
@@ -101,7 +113,16 @@ export function CharactersView({
         only_translated: onlyTranslated ? true : undefined,
       })
       .then((res) => {
-        if (!cancelled) setCharacters(res.items);
+        if (!cancelled) {
+          setCharacters(res.items);
+          if (isUnfiltered) {
+            const nextHasLe = res.items.some((c) => c.rarity === 4);
+            setHasLeRarity(nextHasLe);
+            if (!nextHasLe) {
+              setRarity((prev) => (prev === 4 ? null : prev));
+            }
+          }
+        }
       })
       .catch((err) => console.error('[CharactersView] list failed:', err))
       .finally(() => {
@@ -111,6 +132,39 @@ export function CharactersView({
       cancelled = true;
     };
   }, [unionId, elementId, rarity, onlyR18, onlySkin, onlyTranslated, sfwMode, refreshTick]);
+
+  // Keep full-roster rarity availability synced even when refreshTick fires while filters are active
+  useEffect(() => {
+    if (fullCatalogTickRef.current === refreshTick) return;
+    let cancelled = false;
+    fullCatalogTickRef.current = refreshTick;
+    apiClient
+      .listCharacters({})
+      .then((res) => {
+        if (!cancelled) {
+          const nextHasLe = res.items.some((c) => c.rarity === 4);
+          setHasLeRarity(nextHasLe);
+          if (!nextHasLe) {
+            setRarity((prev) => (prev === 4 ? null : prev));
+          }
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshTick]);
+
+  useEffect(() => {
+    if (rarity === 4 && !hasLeRarity) {
+      setRarity(null);
+    }
+  }, [rarity, hasLeRarity]);
+
+  const visibleRarities = useMemo(
+    () => RARITIES.filter((r) => r.id !== 4 || hasLeRarity),
+    [hasLeRarity]
+  );
 
   const visibleCharacters = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -254,7 +308,7 @@ export function CharactersView({
             ))}
 
             <span style={{ fontSize: '12px', color: 'var(--abyss-text-muted)', marginLeft: '10px' }}>稀有度:</span>
-            {RARITIES.map((r) => (
+            {visibleRarities.map((r) => (
               <button
                 key={r.id}
                 type="button"

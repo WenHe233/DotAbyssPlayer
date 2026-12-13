@@ -301,6 +301,10 @@ export interface DownloadJobInfo {
   total_steps?: number;
   current_step?: string;
   bytes_downloaded?: number;
+  speed_bps?: number;
+  phase?: 'downloading' | 'extracting' | 'syncing' | string;
+  download_completed?: number;
+  download_total?: number;
   l1_hits?: number;
   l2_hits?: number;
   l3_downloads?: number;
@@ -317,6 +321,130 @@ export interface EpisodePrepareResponse {
   manifest?: EpisodeAssetManifest;
 }
 
+export type InstallMode = 'portable' | 'nsis' | 'macos_app' | 'appimage' | 'deb' | 'dev' | string;
+
+export interface AppBuildInfo {
+  appVersion: string;
+  releaseTag?: string | null;
+  buildNumber?: number | null;
+  gitSha?: string | null;
+  builtAt?: string | null;
+  installMode: InstallMode;
+  platform: string;
+  repo?: string;
+}
+
+export interface AppReleaseInfo {
+  tag: string;
+  name: string;
+  body: string;
+  isPrerelease: boolean;
+  publishedAt?: string | null;
+  htmlUrl: string;
+  assetName?: string | null;
+  assetSize?: number | null;
+  downloadUrl?: string | null;
+  sha256Url?: string | null;
+}
+
+export interface AppUpdateCheckResponse {
+  current: AppBuildInfo;
+  hasUpdate: boolean;
+  canAutoApply: boolean;
+  latest: AppReleaseInfo | null;
+  checkedAt: string;
+  error?: string | null;
+}
+
+export type UpdaterStage =
+  | 'idle'
+  | 'downloading'
+  | 'verifying'
+  | 'extracting'
+  | 'restarting'
+  | 'manual'
+  | 'error';
+
+export interface UpdaterProgressState {
+  stage: UpdaterStage;
+  progress: number;
+  bytesDownloaded: number;
+  totalBytes: number;
+  speedBps: number;
+  message: string;
+  filePath?: string | null;
+}
+
+export interface ApplyUpdateRequest {
+  tag: string;
+  assetName: string;
+  downloadUrl: string;
+  sha256Url?: string | null;
+}
+
+export interface ApplyUpdateResponse {
+  ok: boolean;
+  started: boolean;
+  installMode: InstallMode;
+}
+
+export type ResourceSectionKey = 'main' | 'event' | 'character' | 'r18' | string;
+
+export interface ResourceSectionStatus {
+  section: ResourceSectionKey;
+  label: string;
+  total: number;
+  cached: number;
+  missing: number;
+}
+
+export interface ResourceStatusResponse {
+  allReady: boolean;
+  uiPack: {
+    ready: boolean;
+    extractedCount: number;
+    totalCount: number;
+    missingCount: number;
+  };
+  episodes: {
+    total: number;
+    cached: number;
+    missing: number;
+  };
+  sections: ResourceSectionStatus[];
+  localImportableCount: number;
+  localAssetVersion?: string | null;
+  localMasterVersion?: string | null;
+  lastSyncedAt?: string | null;
+}
+
+export interface ResourceUpdateCheckResponse {
+  hasUpdate: boolean;
+  localAssetVersion?: string | null;
+  remoteAssetVersion?: string | null;
+  localMasterVersion?: string | null;
+  remoteMasterVersion?: string | null;
+  isMaintenance: boolean;
+  checkedAt: string;
+  message: string;
+  translationStats?: TranslationSourceStats | null;
+}
+
+export interface SyncLibraryResponse {
+  ok: boolean;
+  meta_refreshed?: boolean;
+  cli_error?: string | null;
+  stats?: Record<string, unknown>;
+  cli?: Record<string, unknown>;
+  job?: DownloadJobInfo;
+  overview: LibraryOverview;
+  added_episodes?: number;
+  added_characters?: number;
+  previous_asset_version?: string | null;
+  asset_version?: string | null;
+  master_version?: string | null;
+}
+
 export interface SseEventPayload {
   type:
     | 'job_progress'
@@ -325,11 +453,18 @@ export interface SseEventPayload {
     | 'episode_ready'
     | 'meta_synced'
     | 'ui_pack_ready'
+    | 'updater_progress'
     | 'ping';
   job?: DownloadJobInfo;
   episode_uid?: string;
   message?: string;
   timestamp?: number;
+  stage?: UpdaterStage;
+  progress?: number;
+  bytesDownloaded?: number;
+  totalBytes?: number;
+  speedBps?: number;
+  filePath?: string | null;
 }
 
 // ============================================================================

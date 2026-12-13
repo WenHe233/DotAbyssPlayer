@@ -11,6 +11,7 @@ import {
 } from './api/i18n';
 import type {
   AppSettings,
+  AppUpdateCheckResponse,
   AudioSettings,
   CompiledScriptPayload,
   DisplayLanguage,
@@ -20,6 +21,7 @@ import type {
   EpisodeSummary,
   I18nDisplaySettings,
   LibraryOverview,
+  UpdaterProgressState,
 } from './types/contracts';
 import { CharactersView } from './ui/hub/CharactersView';
 import { EventsView } from './ui/hub/EventsView';
@@ -29,9 +31,31 @@ import { LoreDictionaryView } from './ui/hub/LoreDictionaryView';
 import { MainStoryView } from './ui/hub/MainStoryView';
 import { MemoryGalleryView } from './ui/hub/MemoryGalleryView';
 import { AdvPlayerStage } from './ui/hud/AdvPlayerStage';
+import { AppUpdateModal } from './ui/modals/AppUpdateModal';
 import { DownloadManagerModal } from './ui/modals/DownloadManagerModal';
 import { EpisodePrepareOverlay } from './ui/modals/EpisodePrepareOverlay';
 import { SettingsModal } from './ui/modals/SettingsModal';
+
+const UPDATER_PRERELEASE_KEY = 'dotabyss_updater_include_prerelease';
+const UPDATER_SKIPPED_TAG_KEY = 'dotabyss_updater_skipped_tag';
+
+function loadIncludePrerelease(): boolean {
+  try {
+    const raw = window.localStorage.getItem(UPDATER_PRERELEASE_KEY);
+    if (raw === 'false') return false;
+  } catch {
+    // ignore storage failures
+  }
+  return true;
+}
+
+function loadSkippedUpdateTag(): string {
+  try {
+    return window.localStorage.getItem(UPDATER_SKIPPED_TAG_KEY) || '';
+  } catch {
+    return '';
+  }
+}
 
 interface ActivePlaybackSession {
   episode: EpisodeDetail;
@@ -76,6 +100,21 @@ export function App() {
 
   const [jobsModalOpen, setJobsModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+
+  const [includePrerelease, setIncludePrerelease] = useState<boolean>(() =>
+    loadIncludePrerelease()
+  );
+  const [skippedUpdateTag, setSkippedUpdateTag] = useState<string>(() =>
+    loadSkippedUpdateTag()
+  );
+  const [updateCheck, setUpdateCheck] = useState<AppUpdateCheckResponse | null>(null);
+  const [checkingAppUpdate, setCheckingAppUpdate] = useState(false);
+  const [updaterProgress, setUpdaterProgress] = useState<UpdaterProgressState | null>(null);
+  const includePrereleaseRef = useRef(includePrerelease);
+  includePrereleaseRef.current = includePrerelease;
+  const platformRef = useRef(settings.platform);
+  platformRef.current = settings.platform;
 
   const [prepareSession, setPrepareSession] = useState<PrepareSessionState | null>(null);
   const [playback, setPlayback] = useState<ActivePlaybackSession | null>(null);
@@ -103,6 +142,115 @@ export function App() {
   useEffect(() => {
     void refreshBootstrap();
   }, [refreshBootstrap]);
+
+  const runAppUpdateCheck = useCallback(
+    async (opts?: { includePrereleaseOverride?: boolean; openModalIfFound?: boolean; silent?: boolean }) => {
+      const usePrerelease = opts?.includePrereleaseOverride ?? includePrereleaseRef.current;
+      if (!opts?.silent) setCheckingAppUpdate(true);
+      try {
+        const res = await apiClient.checkAppUpdate(usePrerelease);
+        setUpdateCheck(res);
+        if (opts?.openModalIfFound && res.hasUpdate) {
+          setUpdateModalOpen(true);
+        }
+        return res;
+      } catch (err) {
+        if (!opts?.silent) {
+          setUpdateCheck((prev) => ({
+            current: prev?.current ?? {
+              appVersion: '2.0.0',
+              installMode: 'dev',
+              platform: platformRef.current || 'unknown',
+            },
+            hasUpdate: false,
+            canAutoApply: false,
+            latest: null,
+            checkedAt: new Date().toISOString(),
+            error: err instanceof Error ? err.message : String(err),
+          }));
+        }
+        return null;
+      } finally {
+        if (!opts?.silent) setCheckingAppUpdate(false);
+      }
+    },
+    []
+  );
+
+  // Silent update check 3 seconds after launch
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void runAppUpdateCheck({ silent: true });
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [runAppUpdateCheck]);
+
+  const handleToggleIncludePrerelease = useCallback((next: boolean) => {
+    setIncludePrerelease(next);
+    try {
+      window.localStorage.setItem(UPDATER_PRERELEASE_KEY, next ? 'true' : 'false');
+    } catch {
+      // ignore storage error
+    }
+  }, []);
+
+  const handleSkipUpdateVersion = useCallback((tag: string) => {
+    setSkippedUpdateTag(tag);
+    try {
+      window.localStorage.setItem(UPDATER_SKIPPED_TAG_KEY, tag);
+    } catch {
+      // ignore storage error
+    }
+  }, []);
+
+  const handleStartApplyUpdate = useCallback(async () => {
+    const latest = updateCheck?.latest;
+    if (!latest?.downloadUrl || !latest?.assetName) return;
+    setUpdaterProgress({
+      stage: 'downloading',
+      progress: 0,
+      bytesDownloaded: 0,
+      totalBytes: latest.assetSize ?? 0,
+      speedBps: 0,
+      message: `正在连接下载 ${latest.assetName}…`,
+      filePath: null,
+    });
+    try {
+      await apiClient.applyAppUpdate({
+        tag: latest.tag,
+        assetName: latest.assetName,
+        downloadUrl: latest.downloadUrl,
+        sha256Url: latest.sha256Url,
+      });
+    } catch (err) {
+      setUpdaterProgress({
+        stage: 'error',
+        progress: 0,
+        bytesDownloaded: 0,
+        totalBytes: latest.assetSize ?? 0,
+        speedBps: 0,
+        message: err instanceof Error ? err.message : String(err),
+        filePath: null,
+      });
+    }
+  }, [updateCheck]);
+
+  const openAppUpdateModalWithStatus = useCallback(() => {
+    setSettingsModalOpen(false);
+    void apiClient
+      .getUpdaterStatus()
+      .then((st) => {
+        if (st && st.stage && st.stage !== 'idle') setUpdaterProgress(st);
+      })
+      .catch(() => {});
+    setUpdateModalOpen(true);
+  }, []);
+
+  const handleOpenUpdaterFolder = useCallback((filePath?: string | null) => {
+    void apiClient.openUpdaterFolder(filePath).catch((err) => {
+      console.error('[App] openUpdaterFolder failed:', err);
+    });
+  }, []);
 
   // If SFW mode is turned on while on R18 gallery tab, return to Main Story
   useEffect(() => {
@@ -161,11 +309,29 @@ export function App() {
         });
       }
 
+      if (ev.type === 'updater_progress') {
+        setUpdaterProgress({
+          stage: ev.stage ?? 'downloading',
+          progress: Number(ev.progress ?? 0),
+          bytesDownloaded: Number(ev.bytesDownloaded ?? 0),
+          totalBytes: Number(ev.totalBytes ?? 0),
+          speedBps: Number(ev.speedBps ?? 0),
+          message: ev.message ?? '',
+          filePath: ev.filePath ?? null,
+        });
+        return;
+      }
+
       if (ev.type === 'meta_synced' || ev.type === 'ui_pack_ready') {
         void apiClient.getOverview().then(setOverview).catch(() => {});
         if (ev.type === 'meta_synced') {
           void apiClient.getSettings().then(setSettings).catch(() => {});
         }
+        setRefreshTick((n) => n + 1);
+      }
+
+      if (ev.type === 'episode_ready' && !prepareRef.current) {
+        void apiClient.getOverview().then(setOverview).catch(() => {});
         setRefreshTick((n) => n + 1);
       }
 
@@ -363,6 +529,12 @@ export function App() {
           (j.status === 'running' || j.status === 'queued')
       ) ?? null;
 
+  const hasUnignoredUpdate = Boolean(
+    updateCheck?.hasUpdate &&
+      updateCheck.latest &&
+      updateCheck.latest.tag !== skippedUpdateTag
+  );
+
   return (
     <div className="hub-shell">
       <HubTopBar
@@ -381,6 +553,9 @@ export function App() {
           setJobsModalOpen(true);
         }}
         onOpenSettings={() => setSettingsModalOpen(true)}
+        updateAvailable={hasUnignoredUpdate}
+        latestUpdateTag={updateCheck?.latest?.tag ?? null}
+        onOpenUpdater={openAppUpdateModalWithStatus}
       />
 
       {/* Non-Blocking Quick Setup / UI Pack Callout Banner */}
@@ -593,10 +768,12 @@ export function App() {
         jobs={jobs}
         overview={overview}
         settings={settings}
+        refreshSignal={refreshTick}
         onClose={() => setJobsModalOpen(false)}
         onJobsChanged={() => {
           void apiClient.listJobs().then(setJobs).catch(() => {});
           void apiClient.getOverview().then(setOverview).catch(() => {});
+          void apiClient.getSettings().then(setSettings).catch(() => {});
           setRefreshTick((n) => n + 1);
         }}
         onOpenSettings={() => setSettingsModalOpen(true)}
@@ -620,6 +797,31 @@ export function App() {
         }}
         onUpdateI18n={handleUpdateI18n}
         onUpdateAudio={handleUpdateAudio}
+        updateCheck={updateCheck}
+        checkingAppUpdate={checkingAppUpdate}
+        includePrerelease={includePrerelease}
+        onToggleIncludePrerelease={handleToggleIncludePrerelease}
+        onCheckAppUpdate={() => {
+          void runAppUpdateCheck({ openModalIfFound: false });
+        }}
+        onOpenAppUpdateModal={openAppUpdateModalWithStatus}
+      />
+
+      {/* Software Auto-Update Modal */}
+      <AppUpdateModal
+        open={updateModalOpen}
+        checkResult={updateCheck}
+        checking={checkingAppUpdate}
+        progress={updaterProgress}
+        onClose={() => setUpdateModalOpen(false)}
+        onSkipVersion={handleSkipUpdateVersion}
+        onRecheck={() => {
+          void runAppUpdateCheck({ silent: false });
+        }}
+        onStartApply={() => {
+          void handleStartApplyUpdate();
+        }}
+        onOpenFolder={handleOpenUpdaterFolder}
       />
     </div>
   );

@@ -1,4 +1,5 @@
 import {
+  ArrowUpCircle,
   BookOpen,
   Download,
   Flame,
@@ -26,6 +27,9 @@ export interface HubTopBarProps {
   overview: LibraryOverview | null;
   onOpenJobs: () => void;
   onOpenSettings: () => void;
+  updateAvailable?: boolean;
+  latestUpdateTag?: string | null;
+  onOpenUpdater?: () => void;
 }
 
 export function HubTopBar({
@@ -39,6 +43,9 @@ export function HubTopBar({
   overview,
   onOpenJobs,
   onOpenSettings,
+  updateAvailable = false,
+  latestUpdateTag = null,
+  onOpenUpdater,
 }: HubTopBarProps) {
   const runningJobs = activeJobs.filter((j) => j.status === 'running' || j.status === 'queued');
   const leadJob = runningJobs[0];
@@ -139,6 +146,20 @@ export function HubTopBar({
             <span>数据与缓存</span>
           )}
         </button>
+
+        {updateAvailable && onOpenUpdater && (
+          <button
+            type="button"
+            className="ab-btn ab-btn-gold ab-btn-sm"
+            data-testid="hub-update-badge"
+            style={{ whiteSpace: 'nowrap', padding: '5px 9px' }}
+            onClick={onOpenUpdater}
+            title={`发现新版本${latestUpdateTag ? ` ${latestUpdateTag}` : ''} — 点击查看更新详情`}
+          >
+            <ArrowUpCircle size={14} />
+            <span>有更新</span>
+          </button>
+        )}
 
         <button
           type="button"

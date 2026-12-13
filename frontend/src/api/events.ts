@@ -110,6 +110,7 @@ class SseEventBus {
         'episode_ready',
         'meta_synced',
         'ui_pack_ready',
+        'updater_progress',
       ] as const) {
         es.addEventListener(namedType, (ev) => {
           const msgEv = ev as MessageEvent<string>;

@@ -19,8 +19,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
-  padding: 10px 20px;
+  gap: 10px;
+  padding: 8px 14px;
   background: linear-gradient(180deg, rgba(24, 19, 36, 0.96) 0%, rgba(15, 12, 23, 0.94) 100%);
   border-bottom: 1px solid var(--abyss-border);
   box-shadow: 0 4px 22px rgba(0, 0, 0, 0.45);
@@ -55,9 +55,9 @@
 }
 
 .hub-brand-main {
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 800;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.05em;
   color: var(--abyss-gold-bright);
   line-height: 1.15;
 }
@@ -71,27 +71,29 @@
 .hub-nav-tabs {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   background: rgba(8, 6, 14, 0.55);
-  padding: 4px;
+  padding: 3px;
   border-radius: var(--abyss-radius-md);
   border: 1px solid var(--abyss-border-subtle);
   overflow-x: auto;
+  min-width: 0;
 }
 
 .hub-nav-tab {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 7px 14px;
+  gap: 5px;
+  padding: 6px 10px;
   border-radius: 7px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--abyss-text-secondary);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 650;
   transition: all 0.16s ease;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .hub-nav-tab:hover {
@@ -115,7 +117,7 @@
 .hub-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
 }
 
@@ -151,8 +153,8 @@
 .hub-sfw-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 11px;
+  gap: 5px;
+  padding: 5px 9px;
   border-radius: 999px;
   font-size: 12px;
   font-weight: 700;
@@ -160,6 +162,7 @@
   background: rgba(255, 255, 255, 0.04);
   color: var(--abyss-text-secondary);
   transition: all 0.16s ease;
+  white-space: nowrap;
 }
 
 .hub-sfw-pill.sfw-on {
@@ -178,14 +181,15 @@
 .hub-job-pill {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
+  gap: 6px;
+  padding: 5px 10px;
   border-radius: 999px;
   border: 1px solid var(--abyss-border);
   background: rgba(20, 17, 30, 0.9);
   font-size: 12px;
   font-weight: 650;
   color: var(--abyss-gold-bright);
+  white-space: nowrap;
 }
 
 .hub-job-mini-bar {
