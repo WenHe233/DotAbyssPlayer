@@ -626,6 +626,14 @@ describe('Round 5 SettingsModal & Translation Source API', () => {
 });
 
 describe('Round 6 Upgrades: CharactersView LE Filter, Dual-Phase Telemetry, Auto-Updater & 3-Section Resource Dashboard', () => {
+  const waitUntil = async (predicate: () => boolean, timeoutMs = 1500) => {
+    const start = Date.now();
+    while (!predicate()) {
+      if (Date.now() - start > timeoutMs) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  };
+
   it('Item 1: preserves rarityLabel(4) === LE, hides LE chip when full roster lacks rarity=4, keeps it across filters, and auto-clears if dropped', async () => {
     expect(rarityLabel(4)).toBe('LE');
     expect(rarityLabel(3)).toBe('SSR');
@@ -675,14 +683,6 @@ describe('Round 6 Upgrades: CharactersView LE Filter, Dual-Phase Telemetry, Auto
         }),
         host
       );
-
-    const waitUntil = async (predicate: () => boolean, timeoutMs = 500) => {
-      const start = Date.now();
-      while (!predicate()) {
-        if (Date.now() - start > timeoutMs) break;
-        await new Promise((r) => setTimeout(r, 15));
-      }
-    };
 
     try {
       // 1. Full roster has NO rarity=4 -> LE chip hidden (only SSR / SR / R)
@@ -1110,7 +1110,11 @@ describe('Round 6 Upgrades: CharactersView LE Filter, Dual-Phase Telemetry, Auto
         }),
         host
       );
-      await new Promise((r) => setTimeout(r, 20));
+      await waitUntil(
+        () =>
+          statusSpy.mock.calls.length >= 1 &&
+          host.querySelector('[data-testid="resources-verdict-bar"]') !== null
+      );
 
       expect(statusSpy).toHaveBeenCalledTimes(1);
 
@@ -1133,7 +1137,11 @@ describe('Round 6 Upgrades: CharactersView LE Filter, Dual-Phase Telemetry, Auto
 
       // Top: check game resource update -> golden banner -> [P1-3] failed meta_refreshed keeps banner & shows error
       (host.querySelector('[data-testid="check-resource-update-btn"]') as HTMLButtonElement).click();
-      await new Promise((r) => setTimeout(r, 20));
+      await waitUntil(
+        () =>
+          checkSpy.mock.calls.length >= 1 &&
+          host.querySelector('[data-testid="resource-update-banner"]') !== null
+      );
       expect(checkSpy).toHaveBeenCalledTimes(1);
       expect(host.querySelector('[data-testid="resource-update-banner"]')?.textContent).toContain('1055');
 
@@ -1154,7 +1162,11 @@ describe('Round 6 Upgrades: CharactersView LE Filter, Dual-Phase Telemetry, Auto
         },
       });
       (host.querySelector('[data-testid="apply-resource-update-btn"]') as HTMLButtonElement).click();
-      await new Promise((r) => setTimeout(r, 20));
+      await waitUntil(
+        () =>
+          (host.textContent || '').includes('远端主数据刷新失败') &&
+          !(host.querySelector('[data-testid="apply-resource-update-btn"]') as HTMLButtonElement | null)?.disabled
+      );
       // Banner MUST remain visible and NO green success notice!
       expect(host.querySelector('[data-testid="resource-update-banner"]')).not.toBeNull();
       expect(host.querySelector('[data-testid="resource-sync-notice"]')).toBeNull();
@@ -1163,7 +1175,11 @@ describe('Round 6 Upgrades: CharactersView LE Filter, Dual-Phase Telemetry, Auto
 
       // Retry succeeds -> clears banner and shows green notice with added counts
       (host.querySelector('[data-testid="apply-resource-update-btn"]') as HTMLButtonElement).click();
-      await new Promise((r) => setTimeout(r, 20));
+      await waitUntil(
+        () =>
+          host.querySelector('[data-testid="resource-sync-notice"]') !== null &&
+          !(host.querySelector('[data-testid="resource-row-r18"] button') as HTMLButtonElement | null)?.disabled
+      );
       expect(syncSpy).toHaveBeenCalledWith({ sync_translations: true, force_meta_refresh: true });
       expect(host.querySelector('[data-testid="resource-update-banner"]')).toBeNull();
       expect(host.querySelector('[data-testid="resource-sync-notice"]')?.textContent).toContain(
@@ -1173,16 +1189,28 @@ describe('Round 6 Upgrades: CharactersView LE Filter, Dual-Phase Telemetry, Auto
       // Click per-section R18 download button
       const r18Btn = host.querySelector('[data-testid="resource-row-r18"] button') as HTMLButtonElement | null;
       expect(r18Btn).not.toBeNull();
+      const jobsChangedBeforeR18 = onJobsChanged.mock.calls.length;
       r18Btn!.click();
-      await new Promise((r) => setTimeout(r, 20));
+      await waitUntil(
+        () =>
+          onJobsChanged.mock.calls.length > jobsChangedBeforeR18 &&
+          createJobSpy.mock.calls.length >= 1 &&
+          !(host.querySelector('[data-testid="download-all-missing-btn"]') as HTMLButtonElement | null)?.disabled
+      );
       expect(createJobSpy).toHaveBeenCalledWith(
         expect.objectContaining({ kind: 'batch_download', section: 'r18' })
       );
 
       // Click "一键补齐全部未下载资源" -> queues ui_pack + batch_download
       createJobSpy.mockClear();
+      const jobsChangedBeforeAll = onJobsChanged.mock.calls.length;
       (host.querySelector('[data-testid="download-all-missing-btn"]') as HTMLButtonElement).click();
-      await new Promise((r) => setTimeout(r, 20));
+      await waitUntil(
+        () =>
+          onJobsChanged.mock.calls.length > jobsChangedBeforeAll &&
+          createJobSpy.mock.calls.length >= 2 &&
+          !(host.querySelector('[data-testid="download-all-missing-btn"]') as HTMLButtonElement | null)?.disabled
+      );
       expect(createJobSpy).toHaveBeenCalledWith({ kind: 'ui_pack' });
       expect(createJobSpy).toHaveBeenCalledWith(
         expect.objectContaining({ kind: 'batch_download' })
@@ -1202,7 +1230,7 @@ describe('Round 6 Upgrades: CharactersView LE Filter, Dual-Phase Telemetry, Auto
         }),
         host
       );
-      await new Promise((r) => setTimeout(r, 20));
+      await waitUntil(() => host.querySelector('[data-testid="resource-row-r18"]') === null);
       expect(host.querySelector('[data-testid="resource-row-r18"]')).toBeNull();
     } finally {
       statusSpy.mockRestore();
@@ -1253,7 +1281,7 @@ describe('Round 6 Upgrades: CharactersView LE Filter, Dual-Phase Telemetry, Auto
         }),
         host
       );
-      await new Promise((r) => setTimeout(r, 30));
+      await waitUntil(() => listSpy.mock.calls.length >= 1);
 
       const labelsHans = Array.from(host.querySelectorAll('button.hub-chip')).map((b) =>
         (b.textContent || '').trim()
@@ -1270,7 +1298,11 @@ describe('Round 6 Upgrades: CharactersView LE Filter, Dual-Phase Telemetry, Auto
       expect(noneBtn).toBeDefined();
       const callsBeforeNone = listSpy.mock.calls.length;
       noneBtn!.click();
-      await new Promise((r) => setTimeout(r, 50));
+      await waitUntil(
+        () =>
+          listSpy.mock.calls.length > callsBeforeNone &&
+          listSpy.mock.calls.some((args) => args[0]?.element_id === 6)
+      );
       expect(listSpy.mock.calls.length).toBeGreaterThan(callsBeforeNone);
       expect(listSpy).toHaveBeenCalledWith(expect.objectContaining({ element_id: 6 }));
 
@@ -1287,7 +1319,9 @@ describe('Round 6 Upgrades: CharactersView LE Filter, Dual-Phase Telemetry, Auto
         }),
         host
       );
-      await new Promise((r) => setTimeout(r, 20));
+      await waitUntil(() =>
+        Array.from(host.querySelectorAll('button.hub-chip')).some((b) => (b.textContent || '').trim() === '無')
+      );
       const labelsHant = Array.from(host.querySelectorAll('button.hub-chip')).map((b) =>
         (b.textContent || '').trim()
       );
@@ -1306,7 +1340,9 @@ describe('Round 6 Upgrades: CharactersView LE Filter, Dual-Phase Telemetry, Auto
         }),
         host
       );
-      await new Promise((r) => setTimeout(r, 20));
+      await waitUntil(() =>
+        Array.from(host.querySelectorAll('button.hub-chip')).some((b) => (b.textContent || '').trim() === '闇')
+      );
       const labelsJa = Array.from(host.querySelectorAll('button.hub-chip')).map((b) =>
         (b.textContent || '').trim()
       );
