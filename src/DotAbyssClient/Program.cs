@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace DotAbyssClient;
 
@@ -21,6 +22,7 @@ internal static class Program
             return options.Command switch
             {
                 AppCommand.SyncMeta => await RunSyncMetaAsync(options),
+                AppCommand.CheckMeta => await RunCheckMetaAsync(options),
                 AppCommand.Download => await RunDownloadAsync(options),
                 _ => throw new ArgumentOutOfRangeException(nameof(options.Command))
             };
@@ -31,6 +33,71 @@ internal static class Program
             Console.Error.WriteLine(ex.StackTrace);
             return 1;
         }
+    }
+
+    private static async Task<int> RunCheckMetaAsync(AppOptions options)
+    {
+        var profile = AssetProfile.FromName(options.ProfileName);
+        using var client = new DotAbyssClient(options.AppKey);
+
+        MaintenanceResponse maintenance;
+        var originalOut = Console.Out;
+        try
+        {
+            // Keep stdout/stderr clean so stdout contains strictly the single-line JSON output.
+            Console.SetOut(TextWriter.Null);
+            maintenance = await client.GetMaintenanceAsync(profile, options.AppVersion, options.AppHash);
+        }
+        finally
+        {
+            Console.SetOut(originalOut);
+        }
+
+        var assetVersion = !string.IsNullOrWhiteSpace(options.Version)
+            ? options.Version
+            : maintenance.GetVersion(profile.AssetVersionKey);
+        var masterVersion = !string.IsNullOrWhiteSpace(options.MasterVersion)
+            ? options.MasterVersion
+            : maintenance.GetMasterVersion();
+
+        var statusRaw = ReadJsonNodeAsString(maintenance.Raw["status"]).Trim();
+        var status = string.IsNullOrEmpty(statusRaw) ? "OK" : statusRaw;
+        var maintType = ReadJsonNodeAsString(maintenance.Raw["contents"]?["maintenance_type"]).Trim();
+        var hasMaintType = !string.IsNullOrWhiteSpace(maintType)
+            && !string.Equals(maintType, "0", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(maintType, "false", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(maintType, "null", StringComparison.OrdinalIgnoreCase);
+        var isMaintenance = !string.Equals(status, "OK", StringComparison.OrdinalIgnoreCase) || hasMaintType;
+
+        var payload = new
+        {
+            profile = profile.Name,
+            assetVersionKey = profile.AssetVersionKey,
+            assetVersion,
+            masterVersion,
+            isMaintenance,
+            checkedAt = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture)
+        };
+
+        var jsonLine = JsonSerializer.Serialize(payload, JsonOptions.Compact);
+        var jsonBytes = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(jsonLine + "\n");
+        await using var stdout = Console.OpenStandardOutput();
+        await stdout.WriteAsync(jsonBytes);
+        await stdout.FlushAsync();
+        return 0;
+    }
+
+    private static string ReadJsonNodeAsString(JsonNode? node)
+    {
+        if (node is null)
+            return string.Empty;
+        if (node is JsonValue jv)
+        {
+            if (jv.TryGetValue<string>(out var s))
+                return s ?? string.Empty;
+            return jv.ToJsonString();
+        }
+        return node.ToJsonString();
     }
 
     private static async Task<int> RunSyncMetaAsync(AppOptions options)
@@ -203,7 +270,8 @@ internal static class Program
 internal enum AppCommand
 {
     Download,
-    SyncMeta
+    SyncMeta,
+    CheckMeta
 }
 
 internal sealed class AppOptions
@@ -247,9 +315,14 @@ internal sealed class AppOptions
                 options.Command = AppCommand.SyncMeta;
                 start = 1;
             }
+            else if (string.Equals(args[0], "check-meta", StringComparison.OrdinalIgnoreCase))
+            {
+                options.Command = AppCommand.CheckMeta;
+                start = 1;
+            }
             else
             {
-                throw new ArgumentException($"Unknown subcommand: {args[0]}. Expected 'sync-meta' or 'download'.");
+                throw new ArgumentException($"Unknown subcommand: {args[0]}. Expected 'sync-meta', 'check-meta', or 'download'.");
             }
         }
 
@@ -336,6 +409,7 @@ internal sealed class AppOptions
     {
         Console.WriteLine("Usage:");
         Console.WriteLine("  dotnet run --project src/DotAbyssClient -- sync-meta --profile windows-dmm-r18 --out workspace/meta");
+        Console.WriteLine("  dotnet run --project src/DotAbyssClient -- check-meta --profile windows-dmm-r18");
         Console.WriteLine("  dotnet run --project src/DotAbyssClient -- download --profile windows-dmm-r18 -o workspace/data");
         Console.WriteLine();
         Console.WriteLine("Options:");
@@ -404,6 +478,13 @@ internal static class JsonOptions
     public static readonly JsonSerializerOptions Pretty = new()
     {
         WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
+    public static readonly JsonSerializerOptions Compact = new()
+    {
+        WriteIndented = false,
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
